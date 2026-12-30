@@ -123,7 +123,7 @@ async function refresh() {
     pw.type = 'password'
     pw.autocomplete = 'new-password'
     return el('div', { class: 'row g-2 align-items-end mb-2' },
-      ...(u.kind === 'admin' ? [a, m] : [el('div', { class: 'col-md-7' }, '访客口令')]), p,
+      a, m, p,
       el('div', { class: 'col-md-2' }, btn('保存', () => post('account', { uid: u.id, username: name.value.trim(), email: mail.value.trim(), password: pw.value }).then(() => '账号已保存'), 'btn-primary')))
   }))
 }

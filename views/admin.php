@@ -37,7 +37,7 @@
   </div></section>
 
   <section class="card shadow-sm mb-4"><div class="card-body">
-    <h2 class="fs-5">账号与访客口令</h2>
+    <h2 class="fs-5">管理员账号</h2>
     <p class="text-muted small">密码至少 9 个字符，留空表示不修改。改密后相应会话立即失效。</p>
     <div id="users"></div>
   </div></section>

@@ -2,8 +2,8 @@
 
 基于 [Hybula Looking Glass](https://github.com/hybula/lookingglass) 改造，一套代码运行主站（controller）与节点（node）。
 
-- 主站：密码登录、Komari 选择性同步、签发短期票据，不转发测速流量。
-- 节点：验票后提供浏览器双向测速、延迟、丢包、路由与三网回程，自带限额。
+- 主站：公开测速页、管理后台、Komari 选择性同步、签发短期票据，不转发测速流量。
+- 节点：验票后提供浏览器双向测速与延迟，自带限额。节点保留诊断接口，但主站不签发诊断票据，目前不可用。
 
 ## 运维
 
@@ -16,7 +16,7 @@ scripts/lgctl help
 主站容器内 CLI：
 
 ```bash
-docker compose exec --user www-data php php /app/lg.php reset-password <账号|visitor>
+docker compose exec --user www-data php php /app/lg.php reset-password <账号>
 docker compose exec -T --user www-data php php /app/lg.php sync --selected
 ```
 

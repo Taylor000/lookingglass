@@ -1,7 +1,6 @@
 <?php declare(strict_types=1);
 // 主站角色：登录、签票、Komari 同步、节点管理
 
-const VISITOR_COOKIE = '__Host-lg_v';
 const ADMIN_COOKIE = '__Host-lg_a';
 const PRE_COOKIE = '__Host-lg_pre';
 
@@ -16,28 +15,19 @@ function controller_route(string $path): void
     switch ($path) {
         case '/':
             method('GET');
-            if (!session('visitor')) {
-                redirect('/login');
-                return;
-            }
-            page('main', ['csrf' => csrf('visitor')], array_column(visible_nodes(), 'domain'));
+            page('main', ['csrf' => pre_csrf()], array_column(visible_nodes(), 'domain'));
             return;
-        case '/login':
-            method('GET', 'POST');
-            $_SERVER['REQUEST_METHOD'] === 'POST' ? login('visitor') : (session('visitor') ? redirect('/') : page('login', ['csrf' => pre_csrf()]));
-            return;
-        case '/logout':
-            method('POST');
-            logout('visitor');
+        case '/login': // 旧的访客登录地址
+            method('GET');
+            redirect('/');
             return;
         case '/api/nodes':
             method('GET');
-            need('visitor');
             json_out(['nodes' => visible_nodes()]);
             return;
         case '/api/tickets':
             method('POST');
-            need('visitor', true);
+            check_origin(pre_csrf());
             json_out(['tickets' => issue_tickets(body_json(), client_ip())]);
             return;
         case '/api/ops/pair':
@@ -47,17 +37,17 @@ function controller_route(string $path): void
             return;
         case '/kidding':
             method('GET');
-            session('admin')
-                ? page('admin', ['csrf' => csrf('admin')], array_filter(array_column(all_nodes(), 'domain')))
+            session()
+                ? page('admin', ['csrf' => csrf()], array_filter(array_column(all_nodes(), 'domain')))
                 : page('admin-login', ['csrf' => pre_csrf()]);
             return;
         case '/kidding/login':
             method('POST');
-            login('admin');
+            login();
             return;
         case '/kidding/logout':
             method('POST');
-            logout('admin');
+            logout();
             return;
     }
     if ($admin) {
@@ -103,31 +93,32 @@ function put_cookie(string $name, string $value, int $expires = 0): void
     setcookie($name, $value, ['expires' => $expires, 'path' => '/', 'secure' => true, 'httponly' => true, 'samesite' => 'Lax']);
 }
 
-function session(string $kind): ?array
+/** 当前管理员会话，闲置 15 分钟或满 12 小时失效。 */
+function session(): ?array
 {
-    static $memo = [];
-    if (array_key_exists($kind, $memo)) {
-        return $memo[$kind];
+    static $memo = false;
+    if ($memo !== false) {
+        return $memo;
     }
-    $sid = $_COOKIE[$kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE] ?? '';
+    $sid = $_COOKIE[ADMIN_COOKIE] ?? '';
     if (!is_string($sid) || !preg_match('/^[0-9a-f]{64}$/D', $sid)) {
-        return $memo[$kind] = null;
+        return $memo = null;
     }
     $t = now();
-    $idle = $kind === 'admin' ? 900 : 1800;
-    $s = row('SELECT s.*, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.kind=? AND s.seen>? AND s.created>?',
-        [hash('sha256', $sid), $kind, $t - $idle, $t - 43200]);
+    $s = row("SELECT s.*, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.kind='admin' AND s.seen>? AND s.created>?",
+        [hash('sha256', $sid), $t - 900, $t - 43200]);
     if ($s && $s['seen'] < $t - 30) {
         q('UPDATE sessions SET seen=? WHERE id=?', [$t, $s['id']]);
     }
-    return $memo[$kind] = $s;
+    return $memo = $s;
 }
 
-function csrf(string $kind): string
+function csrf(): string
 {
-    return hash_hmac('sha256', 'csrf|' . (session($kind)['id'] ?? ''), (string)meta('secret'));
+    return hash_hmac('sha256', 'csrf|' . (session()['id'] ?? ''), (string)meta('secret'));
 }
 
+/** 未登录页面（前台与管理登录页）使用的 CSRF 令牌。 */
 function pre_csrf(): string
 {
     $v = $_COOKIE[PRE_COOKIE] ?? '';
@@ -145,11 +136,11 @@ function check_origin(string $expected): void
     }
 }
 
-function need(string $kind, bool $write = false): array
+function need(bool $write = false): array
 {
-    $s = session($kind) ?? throw new HttpError(401, '请先登录');
+    $s = session() ?? throw new HttpError(401, '请先登录');
     if ($write) {
-        check_origin(csrf($kind));
+        check_origin(csrf());
     }
     return $s;
 }
@@ -174,53 +165,48 @@ function attempt(array $keys): void
     });
 }
 
-function login(string $kind): void
+function login(): void
 {
     check_origin(pre_csrf());
     $d = body_json();
     $pw = $d['password'] ?? '';
-    $name = $kind === 'admin' ? str_in($d, 'username', 64) : 'visitor';
+    $name = str_in($d, 'username', 64);
     if (!is_string($pw) || strlen($pw) > 72) {
         throw new HttpError(403, '登录失败');
     }
     $src = source_key(client_ip());
-    $keys = ["$kind|src|$src"];
-    if ($kind === 'admin') {
-        $keys[] = 'admin|user|' . hash('sha256', $name);
-    }
+    $keys = ["admin|src|$src", 'admin|user|' . hash('sha256', $name)];
     attempt($keys);
-    $u = row('SELECT * FROM users WHERE username=? AND kind=?', [$name, $kind]);
+    $u = row("SELECT * FROM users WHERE username=? AND kind='admin'", [$name]);
     // 账号不存在也做一次等价计算，避免时间差
     $ok = password_verify($pw, $u['hash'] ?? '$2y$10$7EqJtq98hPqEX7fNZaFWoOhi5l8r1Xq0kC9pQ5m1m9y5pP6n1vQ2W');
     if (!$u || !$ok) {
-        audit("login:$kind", 'fail', $src);
+        audit('login:admin', 'fail', $src);
         throw new HttpError(403, '登录失败');
     }
     $sid = bin2hex(random_bytes(32));
-    $cookie = $kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE;
-    tx(function () use ($keys, $u, $kind, $sid, $cookie, $src, $pw) {
+    tx(function () use ($keys, $u, $sid, $src, $pw) {
         foreach ($keys as $k) {
             q('DELETE FROM login_attempts WHERE k=?', [$k]);
         }
-        if (is_string($_COOKIE[$cookie] ?? null)) {
-            q('DELETE FROM sessions WHERE id=?', [hash('sha256', $_COOKIE[$cookie])]);
+        if (is_string($_COOKIE[ADMIN_COOKIE] ?? null)) {
+            q('DELETE FROM sessions WHERE id=?', [hash('sha256', $_COOKIE[ADMIN_COOKIE])]);
         }
         if (password_needs_rehash($u['hash'], PASSWORD_DEFAULT)) {
             q('UPDATE users SET hash=? WHERE id=?', [password_hash($pw, PASSWORD_DEFAULT), $u['id']]);
         }
-        q('INSERT INTO sessions(id,kind,user_id,created,seen) VALUES(?,?,?,?,?)', [hash('sha256', $sid), $kind, $u['id'], now(), now()]);
-        audit("login:$kind", 'ok', $src, $u['username']);
+        q('INSERT INTO sessions(id,kind,user_id,created,seen) VALUES(?,?,?,?,?)', [hash('sha256', $sid), 'admin', $u['id'], now(), now()]);
+        audit('login:admin', 'ok', $src, $u['username']);
     });
-    put_cookie($cookie, $sid);
-    put_cookie(PRE_COOKIE, '', 1);
+    put_cookie(ADMIN_COOKIE, $sid);
     json_out(['ok' => true]);
 }
 
-function logout(string $kind): void
+function logout(): void
 {
-    $s = need($kind, true);
+    $s = need(true);
     q('DELETE FROM sessions WHERE id=?', [$s['id']]);
-    put_cookie($kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE, '', 1);
+    put_cookie(ADMIN_COOKIE, '', 1);
     json_out(['ok' => true]);
 }
 
@@ -276,8 +262,8 @@ function issue_tickets(array $d, string $ip): array
 {
     $act = $d['action'] ?? null;
     $ids = $d['nodes'] ?? null;
-    if (!in_array($act, ['probe', 'speed', 'check'], true) || !is_array($ids) || !array_is_list($ids) || !$ids
-        || count($ids) > ($act === 'probe' ? 10 : 1) || array_diff(array_keys($d), ['action', 'nodes', 'check'])) {
+    if (!in_array($act, ['probe', 'speed'], true) || !is_array($ids) || !array_is_list($ids) || !$ids
+        || count($ids) > ($act === 'probe' ? 10 : 1) || array_diff(array_keys($d), ['action', 'nodes'])) {
         throw new HttpError(400, '请求无效');
     }
     foreach ($ids as $id) {
@@ -285,16 +271,8 @@ function issue_tickets(array $d, string $ip): array
             throw new HttpError(400, '请求无效');
         }
     }
-    $extra = [];
-    if ($act === 'check') {
-        $chk = $d['check'] ?? '';
-        if (!in_array($chk, ['loss', 'route', 'mtr', 'isp:all', 'isp:telecom', 'isp:unicom', 'isp:mobile'], true)) {
-            throw new HttpError(400, '诊断类型无效');
-        }
-        $extra = ['chk' => $chk];
-    }
     $src = source_key($ip);
-    return tx(function () use ($act, $ids, $extra, $src) {
+    return tx(function () use ($act, $ids, $src) {
         $ids = array_values(array_unique($ids));
         foreach ($ids as $id) {
             if (!row('SELECT 1 FROM nodes WHERE id=? AND enabled=1 AND selected=1 AND domain IS NOT NULL', [$id])) {
@@ -310,11 +288,11 @@ function issue_tickets(array $d, string $ip): array
             }
             rate('speed', $src, [60 => 1, 3600 => 6], 15);
         } else {
-            rate($act, $src, [60 => $act === 'check' ? 4 : 12]);
+            rate($act, $src, [60 => 12]);
         }
         $out = [];
         foreach ($ids as $id) {
-            [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30, $extra);
+            [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30);
             q('INSERT INTO tickets(jti,action,node,src,ts,exp) VALUES(?,?,?,?,?,?)', [$c['jti'], $act, $id, $src, $t, $c['exp']]);
             $out[$id] = $jwt;
         }
@@ -639,12 +617,12 @@ function admin_api(string $op): void
 {
     if ($op === 'state') {
         method('GET');
-        need('admin');
+        need();
         json_out(admin_state());
         return;
     }
     method('POST');
-    $s = need('admin', true);
+    $s = need(true);
     $who = $s['username'];
     $d = body_json();
     $id = isset($d['id']) ? str_in($d, 'id', 32) : '';
@@ -763,21 +741,19 @@ function admin_api(string $op): void
             if ($pw !== '') {
                 check_password($pw);
             }
-            if ($u['kind'] === 'admin') {
-                $name = str_in($d, 'username', 64);
-                $mail = str_in($d, 'email', 120);
-                if (!preg_match('/^[A-Za-z0-9_.-]{2,64}$/D', $name) || ($mail !== '' && !filter_var($mail, FILTER_VALIDATE_EMAIL))) {
-                    throw new HttpError(400, '账号或邮箱无效');
-                }
-                if (row('SELECT 1 FROM users WHERE username=? AND id!=?', [$name, $u['id']])) {
-                    throw new HttpError(409, '账号已存在');
-                }
-                q('UPDATE users SET username=?, email=? WHERE id=?', [$name, $mail, $u['id']]);
+            $name = str_in($d, 'username', 64);
+            $mail = str_in($d, 'email', 120);
+            if (!preg_match('/^[A-Za-z0-9_.-]{2,64}$/D', $name) || ($mail !== '' && !filter_var($mail, FILTER_VALIDATE_EMAIL))) {
+                throw new HttpError(400, '账号或邮箱无效');
             }
+            if (row('SELECT 1 FROM users WHERE username=? AND id!=?', [$name, $u['id']])) {
+                throw new HttpError(409, '账号已存在');
+            }
+            q('UPDATE users SET username=?, email=? WHERE id=?', [$name, $mail, $u['id']]);
             if ($pw !== '') {
                 set_password($u['id'], $pw);
             }
-            $log($u['kind'] . ($pw !== '' ? ' 改密' : ''));
+            $log($u['username'] . ($pw !== '' ? ' 改密' : ''));
             break;
         default:
             throw new HttpError(404, '不存在');
@@ -791,7 +767,7 @@ function admin_state(): array
         'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id']))], all_nodes()),
         'runs' => q('SELECT ts,who,ok,count,error FROM sync_runs ORDER BY id DESC LIMIT 10')->fetchAll(),
         'paused' => meta('sync_paused') === '1',
-        'users' => q('SELECT id,kind,username,email FROM users ORDER BY id')->fetchAll(),
+        'users' => q('SELECT id,username,email FROM users ORDER BY id')->fetchAll(),
         'audit' => q('SELECT ts,who,action,status,detail FROM audit ORDER BY id DESC LIMIT 30')->fetchAll(),
         'komari' => LG_KOMARI_URL,
         'now' => now(),

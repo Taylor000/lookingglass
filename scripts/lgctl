@@ -251,10 +251,10 @@ do_install() {
   docker compose up -d --quiet-pull
   wait_healthy || { docker compose logs --tail=30; die "服务未就绪"; }
   if [ "$ROLE" = controller ]; then
-    local f="/root/lg-credentials-$(date +%Y%m%d-%H%M%S).txt" a v
-    a=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20); v=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-14)
-    printf '%s\n%s\n' "$a" "$v" | docker compose exec -T --user www-data php php /app/lg.php init-auth "$ADMIN" "$EMAIL"
-    printf '主站 %s\n访客口令 %s\n\n管理 %s/kidding\n账号 %s\n密码 %s\n' "$ORIGIN" "$v" "$ORIGIN" "$ADMIN" "$a" > "$f"
+    local f="/root/lg-credentials-$(date +%Y%m%d-%H%M%S).txt" a
+    a=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20)
+    printf '%s\n' "$a" | docker compose exec -T --user www-data php php /app/lg.php init-auth "$ADMIN" "$EMAIL"
+    printf '主站 %s\n\n管理 %s/kidding\n账号 %s\n密码 %s\n' "$ORIGIN" "$ORIGIN" "$ADMIN" "$a" > "$f"
     say "初始口令已保存到 $f"
   fi
   say "安装完成，版本 $tag"

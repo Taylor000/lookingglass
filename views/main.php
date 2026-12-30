@@ -3,7 +3,6 @@
 <div class="main-container mx-auto p-3 py-md-5">
   <header class="d-flex align-items-center justify-content-between pb-3 mb-4 border-bottom">
     <h1 class="fs-3 m-0">Looking Glass</h1>
-    <button class="btn btn-sm btn-outline-secondary" id="logout">退出</button>
   </header>
   <main>
     <section class="card shadow-lg mb-4"><div class="card-body">
@@ -44,21 +43,6 @@
       </div>
       <div class="small text-muted mt-3" id="quota"></div>
       <div class="alert alert-warning mt-3 mb-0 d-none" id="speed-msg" role="alert"></div>
-    </div></section>
-
-    <section class="card shadow-lg mb-4"><div class="card-body">
-      <h2 class="fs-4 mb-3">网络诊断</h2>
-      <div class="d-flex flex-wrap gap-2" id="checks">
-        <button class="btn btn-outline-primary" data-check="route" disabled>我的线路</button>
-        <button class="btn btn-outline-primary" data-check="isp:telecom" disabled>电信</button>
-        <button class="btn btn-outline-primary" data-check="isp:unicom" disabled>联通</button>
-        <button class="btn btn-outline-primary" data-check="isp:mobile" disabled>移动</button>
-        <button class="btn btn-outline-primary" data-check="isp:all" disabled>三网对比</button>
-        <button class="btn btn-outline-primary" data-check="loss" disabled>丢包</button>
-      </div>
-      <div class="alert alert-warning mt-3 mb-0 d-none" id="check-msg" role="alert"></div>
-      <div id="out" class="mt-3" aria-live="polite"></div>
-      <p class="text-muted small mt-3 mb-0">路由方向为节点到你的公网出口，浏览器无法测出去程。三网结果只代表样本线路。未使用外部地理查询，识别不出的网络显示未知。</p>
     </div></section>
   </main>
   <footer class="text-muted small border-top pt-3">基于 Hybula Looking Glass (MPL-2.0)</footer>

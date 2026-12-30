@@ -39,17 +39,14 @@ try {
                 throw new RuntimeException('用法：lg.php init-auth <管理员账号> <邮箱>');
             }
             $a = ask('管理员密码');
-            $v = ask('访客口令');
             check_password($a);
-            check_password($v);
-            tx(function () use ($name, $mail, $a, $v) {
+            tx(function () use ($name, $mail, $a) {
                 q("INSERT INTO users(kind,username,email,hash) VALUES('admin',?,?,?)", [$name, $mail, password_hash($a, PASSWORD_DEFAULT)]);
-                q("INSERT INTO users(kind,username,hash) VALUES('visitor','visitor',?)", [password_hash($v, PASSWORD_DEFAULT)]);
             });
             echo "账号已创建\n";
             break;
         case 'reset-password':
-            $u = row('SELECT id FROM users WHERE username=?', [$argv[2] ?? '']) ?? throw new RuntimeException('账号不存在，访客口令请用 visitor');
+            $u = row('SELECT id FROM users WHERE username=?', [$argv[2] ?? '']) ?? throw new RuntimeException('账号不存在');
             set_password($u['id'], ask('新密码'));
             q('DELETE FROM login_attempts');
             audit('cli:reset', 'ok', 'cli', $argv[2]);
