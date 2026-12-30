@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# Looking Glass 运维脚本：install / update / status / disable / uninstall / backup / pack
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'T'
+用法: lgctl <命令> --dir <项目目录> [选项]
+
+  install    --role controller|node --domain <域名> [--port 15600] --origin https://主站
+             节点另需 --node-id <ID> --key-file <文件>
+             可选 --speed on|off  --billing-day 1-28  --name <名称>  --tls caddy|none
+             主站另需 --komari https://地址  --admin 账号  --email 邮箱
+             源码 --archive <tar.gz> 或 --source <git 地址> --version <提交或标签>
+  update     --archive <tar.gz> | --version <提交或标签>   [--key-file <文件>]
+  status     查看状态
+  disable    节点关闭测速（保留诊断）；主站停止服务
+  uninstall  停止并删除容器，保留 state、secrets 和配置
+  backup     备份源码与运行状态到 /root
+  pack       --out <tar.gz>  从源码目录打包已提交版本
+  --yes      跳过确认
+T
+}
+
+die() { echo "错误: $*" >&2; exit 1; }
+say() { echo "[lgctl] $*"; }
+
+CMD="${1:-}"; [ $# -gt 0 ] && shift
+DIR= ROLE= DOMAIN= PORT=15600 ORIGIN= NODE_ID= KEY_FILE= SPEED=off BILLING=1 NAME= TLS=none
+KOMARI= ADMIN= EMAIL= ARCHIVE= SOURCE= VERSION= OUT= YES=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes) YES=1; shift; continue;;
+    --dir|--role|--domain|--port|--origin|--node-id|--key-file|--speed|--billing-day|--name|--tls|--komari|--admin|--email|--archive|--source|--version|--out)
+      [ $# -ge 2 ] || die "$1 缺少值";;
+    *) die "未知参数 $1";;
+  esac
+  case "$1" in
+    --dir) DIR=$2;; --role) ROLE=$2;; --domain) DOMAIN=$2;; --port) PORT=$2;; --origin) ORIGIN=$2;; --node-id) NODE_ID=$2;;
+    --key-file) KEY_FILE=$2;; --speed) SPEED=$2;; --billing-day) BILLING=$2;; --name) NAME=$2;; --tls) TLS=$2;; --komari) KOMARI=$2;;
+    --admin) ADMIN=$2;; --email) EMAIL=$2;; --archive) ARCHIVE=$2;; --source) SOURCE=$2;; --version) VERSION=$2;; --out) OUT=$2;;
+  esac
+  shift 2
+done
+
+confirm() {
+  [ "$YES" = 1 ] && return
+  read -r -p "确认执行？输入 yes: " a
+  [ "$a" = yes ] || die "已取消"
+}
+
+need_dir() { [ -n "$DIR" ] || die "缺少 --dir"; case "$DIR" in /*) ;; *) die "--dir 须为绝对路径";; esac; }
+installed() { need_dir; [ -f "$DIR/compose.yaml" ] && [ -f "$DIR/config.php" ] || die "$DIR 不是已安装的项目"; cd "$DIR"; ROLE=$(sed -n "s/^const LG_ROLE = '\(.*\)';/\1/p" config.php); PORT=$(sed -n 's/.*127\.0\.0\.1:\([0-9]*\):8080.*/\1/p' compose.yaml); }
+
+check_env() {
+  [ "$(id -u)" = 0 ] || die "需要 root"
+  command -v docker >/dev/null || die "未安装 Docker"
+  docker compose version >/dev/null 2>&1 || die "缺少 Docker Compose v2"
+  local free; free=$(df -Pm "$(dirname "$DIR")" | awk 'NR==2{print $4}')
+  [ "$free" -ge 1500 ] || die "可用空间不足 1500 MiB（当前 $free）"
+}
+
+port_busy() { ss -Hlnt | awk '{print $4}' | grep -q ":$1\$"; }
+
+# 从归档或 git 取源码到 $1，写出版本号到 $1/VERSION
+fetch_src() {
+  if [ -n "$ARCHIVE" ]; then
+    mkdir -p "$1"; tar -xzf "$ARCHIVE" -C "$1" --no-same-owner
+    [ -f "$1/VERSION" ] || die "归档缺少 VERSION"
+  else
+    [ -n "$SOURCE" ] && [ -n "$VERSION" ] || die "需要 --archive，或 --source 与 --version"
+    git clone -q "$SOURCE" "$1"
+    git -C "$1" -c advice.detachedHead=false checkout -q "$VERSION"
+    git -C "$1" rev-parse --short HEAD > "$1/VERSION"
+  fi
+  grep -qE '^[0-9A-Za-z._-]{1,40}$' "$1/VERSION" || die "VERSION 无效"
+  # 容器内的 www-data 与 nginx 需要能读取源码
+  chmod -R u=rwX,go=rX "$1"
+}
+
+write_compose() {
+  local cap keys=''
+  if [ "$ROLE" = node ]; then cap='cap_add: [NET_RAW]'
+  else cap='cap_drop: [NET_RAW]'; keys=$'\n      - ./secrets/nodes:/run/lg/nodes'; fi
+  cat > compose.yaml <<Y
+name: $(basename "$DIR" | tr 'A-Z.' 'a-z-')
+services:
+  php:
+    build:
+      context: ./src
+      dockerfile: Dockerfile.lite
+    image: local/lg-lite:\${LG_TAG:?set LG_TAG}
+    restart: unless-stopped
+    volumes:
+      - ./config.php:/app/config.php:ro
+      - ./state:/data
+      - ./secrets:/run/lg:ro$keys
+    $cap
+    pids_limit: 64
+    logging: &logs
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+  gateway:
+    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    depends_on: [php]
+    restart: unless-stopped
+    ports: ["127.0.0.1:$PORT:8080"]
+    volumes:
+      - ./src/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    logging: *logs
+Y
+  [ "$TLS" = caddy ] || return 0
+  cat >> compose.yaml <<'Y'
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy:/data
+    logging: *logs
+Y
+  local redir=''
+  port_busy 80 && redir='auto_https disable_redirects'
+  cat > Caddyfile <<C
+{
+	admin off
+	$redir
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 30s
+		}
+	}
+}
+$DOMAIN {
+	request_body {
+		max_size 16MiB
+	}
+	@health path /healthz
+	respond @health 404
+	reverse_proxy 127.0.0.1:$PORT {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up -Authorization
+		header_up -CF-Connecting-IP
+		header_up -Forwarded
+		flush_interval -1
+	}
+}
+C
+  chmod 644 Caddyfile
+}
+
+write_config() {
+  if [ "$ROLE" = node ]; then
+    local on=false; [ "$SPEED" = on ] && on=true
+    cat > config.php <<P
+<?php
+const LG_ROLE = 'node';
+const LG_ORIGIN = '$ORIGIN';
+const LG_NODE_ID = '$NODE_ID';
+const LG_NODE_NAME = '${NAME:-$NODE_ID}';
+const LG_SPEED_ENABLED = $on;
+// 可覆盖的限额见 lib/core.php 的 limits()，billing_day 为流量重置日
+const LG_LIMITS = ['billing_day' => $BILLING];
+// 三网样本，与运维工作台的线路探测一致；设为 null 则页面显示未配置
+const LG_ISP_TARGETS = [
+    'telecom' => ['name' => '上海电信', 'ip' => '202.96.209.133'],
+    'unicom' => ['name' => '北京联通', 'ip' => '202.106.195.68'],
+    'mobile' => ['name' => '广州移动', 'ip' => '120.196.165.24'],
+];
+P
+  else
+    cat > config.php <<P
+<?php
+const LG_ROLE = 'controller';
+const LG_ORIGIN = '$ORIGIN';
+const LG_KOMARI_URL = '$KOMARI';
+const LG_KOMARI_PATH = '/api/nodes';
+const LG_KOMARI_SOURCE = '${KOMARI#https://}';
+// 允许调用 /api/ops 的运维工作台出口 IP，另需 secrets/ops.token
+const LG_OPS_IPS = [];
+P
+  fi
+}
+
+set_perms() {
+  local uid gid
+  uid=$(docker run --rm --entrypoint id "local/lg-lite:$1" -u www-data)
+  gid=$(docker run --rm --entrypoint id "local/lg-lite:$1" -g www-data)
+  chown "$uid:$gid" state; chmod 700 state
+  chown "root:$gid" config.php; chmod 640 config.php
+  chown -R "root:$gid" secrets; chmod 750 secrets
+  find secrets -type f -exec chmod 640 {} +
+  if [ -d secrets/nodes ]; then chown -R "$uid:$gid" secrets/nodes; chmod 750 secrets/nodes; fi
+}
+
+install_key() {
+  [ -n "$KEY_FILE" ] || return 0
+  grep -qE '^[a-z0-9]{1,16}:[0-9a-f]{64}$' "$KEY_FILE" || die "密钥文件格式无效"
+  install -m 640 "$KEY_FILE" secrets/node.key
+}
+
+wait_healthy() {
+  local i
+  for i in $(seq 1 30); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Real-IP: 127.0.0.1' "http://127.0.0.1:$PORT/healthz")" = 204 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+do_install() {
+  need_dir; check_env
+  case "$ROLE" in controller|node) ;; *) die "--role 须为 controller 或 node";; esac
+  [[ "$DOMAIN" =~ ^[a-z0-9.-]+$ ]] || die "域名无效"
+  [ "$ROLE" = controller ] && ORIGIN="https://$DOMAIN"
+  [[ "$ORIGIN" =~ ^https://[a-z0-9.-]+$ ]] || die "--origin 无效"
+  [[ "$PORT" =~ ^[0-9]+$ ]] || die "端口无效"
+  case "$TLS" in caddy|none) ;; *) die "--tls 须为 caddy 或 none";; esac
+  if [ "$ROLE" = node ]; then
+    [[ "$NODE_ID" =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || die "--node-id 无效"
+    [ -n "$KEY_FILE" ] || die "节点需要 --key-file"
+    [[ "$BILLING" =~ ^([1-9]|1[0-9]|2[0-8])$ ]] || die "--billing-day 须为 1-28"
+    [[ "$NAME" != *[\'\\]* ]] || die "名称不能包含引号或反斜杠"
+  else
+    [[ "$KOMARI" =~ ^https://[a-z0-9.-]+$ ]] || die "--komari 无效"
+    [[ "$ADMIN" =~ ^[A-Za-z0-9_.-]{2,64}$ ]] || die "--admin 无效"
+    [[ "$EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "--email 无效"
+  fi
+  # 已有安装不覆盖，避免重置口令、额度或密钥
+  [ ! -e "$DIR/config.php" ] && [ ! -e "$DIR/state/lg.sqlite" ] || die "$DIR 已安装，请用 update"
+  port_busy "$PORT" && die "端口 $PORT 已被占用，请换用 13000-20000 的空闲整百端口"
+  [ "$TLS" = caddy ] && port_busy 443 && die "443 已被占用，请用 --tls none 并在现有 Web 服务中反代"
+  say "角色 $ROLE  域名 $DOMAIN  目录 $DIR  监听 127.0.0.1:$PORT  HTTPS $TLS"
+  confirm
+  mkdir -p "$DIR"; chmod 755 "$DIR"; cd "$DIR"
+  [ -e src ] || fetch_src src
+  [ -f src/VERSION ] && cp src/VERSION .version || git -C src rev-parse --short HEAD > .version
+  local tag; tag=$(cat .version)
+  mkdir -p state secrets; [ "$ROLE" = controller ] && mkdir -p secrets/nodes
+  install_key
+  echo "LG_TAG=$tag" > .env
+  write_config; write_compose
+  docker compose config -q
+  docker compose build -q php
+  set_perms "$tag"
+  docker compose run --rm -T --no-deps --user www-data php php /app/lg.php config-check
+  docker compose run --rm -T --no-deps --user www-data php php /app/init-state.php
+  docker compose up -d --quiet-pull
+  wait_healthy || { docker compose logs --tail=30; die "服务未就绪"; }
+  if [ "$ROLE" = controller ]; then
+    local f="/root/lg-credentials-$(date +%Y%m%d-%H%M%S).txt" a v
+    a=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20); v=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-14)
+    printf '%s\n%s\n' "$a" "$v" | docker compose exec -T --user www-data php php /app/lg.php init-auth "$ADMIN" "$EMAIL"
+    printf '主站 %s\n访客口令 %s\n\n管理 %s/kidding\n账号 %s\n密码 %s\n' "$ORIGIN" "$v" "$ORIGIN" "$ADMIN" "$a" > "$f"
+    say "初始口令已保存到 $f"
+  fi
+  say "安装完成，版本 $tag"
+}
+
+do_backup() {
+  local b="/root/lg-backup-$(basename "$DIR")-$(date +%Y%m%d-%H%M%S)" extra=()
+  mkdir "$b"
+  local f; for f in Caddyfile caddy upstream.commit .version; do [ -e "$f" ] && extra+=("$f"); done
+  if [ -d src/.git ]; then git -C src bundle create -q "$b/source.bundle" --all; else tar -czf "$b/source.tgz" src; fi
+  docker compose stop -t 5 gateway php >/dev/null 2>&1
+  trap 'docker compose start php gateway >/dev/null 2>&1' EXIT
+  tar -czf "$b/runtime.tgz" compose.yaml .env config.php state secrets "${extra[@]}"
+  docker compose start php gateway >/dev/null 2>&1
+  trap - EXIT
+  (cd "$b" && sha256sum source.* runtime.tgz > SHA256SUMS)
+  say "备份 $b（含密钥，请加密离机保存）"
+}
+
+do_update() {
+  installed; check_env
+  local old new; old=$(sed -n 's/^LG_TAG=//p' .env)
+  say "更新 $DIR（角色 $ROLE，当前 $old）"
+  confirm
+  do_backup
+  local swapped=0
+  if [ -n "$ARCHIVE" ]; then
+    rm -rf src.new; fetch_src src.new; new=$(cat src.new/VERSION)
+  else
+    [ -n "$VERSION" ] && [ -d src/.git ] || die "需要 --archive，或在 git 源码上指定 --version"
+    [ -z "$(git -C src status --porcelain)" ] || die "src 有未提交的改动"
+    rm -rf src.new; cp -a src src.new
+    git -C src.new -c advice.detachedHead=false checkout -q "$VERSION"
+    new=$(git -C src.new rev-parse --short HEAD); chmod -R u=rwX,go=rX src.new
+  fi
+  [ -f secrets/node.key ] && cp -p secrets/node.key secrets/node.key.old
+  rm -rf src.old; mv src src.old; mv src.new src; swapped=1
+  install_key
+  echo "LG_TAG=$new" > .env
+  if docker compose build -q php && set_perms "$new" && docker compose up -d --force-recreate php gateway && wait_healthy; then
+    rm -rf src.old secrets/node.key.old; echo "$new" > .version
+    say "已更新到 $new（旧镜像 local/lg-lite:$old 保留）"
+    return
+  fi
+  say "更新失败，正在回退到 $old"
+  rm -rf src.failed; mv src src.failed; mv src.old src
+  [ -f secrets/node.key.old ] && mv secrets/node.key.old secrets/node.key
+  echo "LG_TAG=$old" > .env
+  docker compose up -d --no-build --force-recreate php gateway
+  wait_healthy && die "已回退，失败的源码在 src.failed" || die "回退后仍未就绪，请检查 docker compose logs"
+}
+
+case "$CMD" in
+  install) do_install;;
+  update) do_update;;
+  backup) installed; do_backup;;
+  status)
+    installed
+    echo "角色 $ROLE  版本 $(cat .version)  端口 $PORT"
+    docker compose ps --format 'table {{.Service}}\t{{.Status}}'
+    [ "$ROLE" = node ] && { grep LG_SPEED_ENABLED config.php; docker compose exec -T --user www-data php php /app/lg.php budget; }
+    wait_healthy && echo "健康检查正常";;
+  disable)
+    installed; say "停用 $DIR（$ROLE）"; confirm
+    if [ "$ROLE" = node ]; then
+      sed -i 's/^const LG_SPEED_ENABLED = .*/const LG_SPEED_ENABLED = false;/' config.php
+      docker compose up -d --force-recreate php gateway; wait_healthy; say "测速已关闭，诊断仍可用"
+    else docker compose stop; fi;;
+  uninstall)
+    installed; say "停止并删除 $DIR 的容器，保留 state、secrets 和配置"; confirm
+    docker compose down; say "已卸载，数据保留在 $DIR";;
+  pack)
+    need_dir; [ -n "$OUT" ] || die "缺少 --out"
+    [ -z "$(git -C "$DIR" status --porcelain)" ] || die "有未提交的改动"
+    v=$(git -C "$DIR" rev-parse --short HEAD); t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    git -C "$DIR" archive HEAD | tar -x -C "$t"; echo "$v" > "$t/VERSION"
+    tar -C "$t" --owner=0 --group=0 --sort=name -czf "$OUT" .; say "已打包 $v 到 $OUT";;
+  ''|-h|--help|help) usage;;
+  *) usage; die "未知命令 $CMD";;
+esac

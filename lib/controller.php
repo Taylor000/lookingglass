@@ -1,0 +1,799 @@
+<?php declare(strict_types=1);
+// 主站角色：登录、签票、Komari 同步、节点管理
+
+const VISITOR_COOKIE = '__Host-lg_v';
+const ADMIN_COOKIE = '__Host-lg_a';
+const PRE_COOKIE = '__Host-lg_pre';
+
+function controller_route(string $path): void
+{
+    header('X-Frame-Options: DENY');
+    if (str_starts_with($path, '/assets/')) {
+        asset(substr($path, 8));
+        return;
+    }
+    $admin = str_starts_with($path, '/kidding/api/');
+    switch ($path) {
+        case '/':
+            method('GET');
+            if (!session('visitor')) {
+                redirect('/login');
+                return;
+            }
+            page('main', ['csrf' => csrf('visitor')], array_column(visible_nodes(), 'domain'));
+            return;
+        case '/login':
+            method('GET', 'POST');
+            $_SERVER['REQUEST_METHOD'] === 'POST' ? login('visitor') : (session('visitor') ? redirect('/') : page('login', ['csrf' => pre_csrf()]));
+            return;
+        case '/logout':
+            method('POST');
+            logout('visitor');
+            return;
+        case '/api/nodes':
+            method('GET');
+            need('visitor');
+            json_out(['nodes' => visible_nodes()]);
+            return;
+        case '/api/tickets':
+            method('POST');
+            need('visitor', true);
+            json_out(['tickets' => issue_tickets(body_json(), client_ip())]);
+            return;
+        case '/api/ops/pair':
+        case '/api/ops/health':
+            method('POST');
+            ops_api($path);
+            return;
+        case '/kidding':
+            method('GET');
+            session('admin')
+                ? page('admin', ['csrf' => csrf('admin')], array_filter(array_column(all_nodes(), 'domain')))
+                : page('admin-login', ['csrf' => pre_csrf()]);
+            return;
+        case '/kidding/login':
+            method('POST');
+            login('admin');
+            return;
+        case '/kidding/logout':
+            method('POST');
+            logout('admin');
+            return;
+    }
+    if ($admin) {
+        admin_api(substr($path, 13));
+        return;
+    }
+    throw new HttpError(404, '不存在');
+}
+
+function redirect(string $to): void
+{
+    header('Cache-Control: no-store');
+    header('Location: ' . $to, true, 302);
+}
+
+function asset(string $name): void
+{
+    method('GET', 'HEAD');
+    $types = ['bootstrap.min.css' => 'text/css', 'app.css' => 'text/css', 'theme.js' => 'text/javascript', 'common.js' => 'text/javascript',
+        'login.js' => 'text/javascript', 'app.js' => 'text/javascript', 'admin.js' => 'text/javascript'];
+    if (!isset($types[$name])) {
+        throw new HttpError(404, '不存在');
+    }
+    header('Content-Type: ' . $types[$name] . '; charset=utf-8');
+    readfile(__DIR__ . '/../assets/' . $name);
+}
+
+function page(string $view, array $vars, array $domains = []): void
+{
+    $connect = implode(' ', array_map(fn($d) => 'https://' . $d, $domains));
+    header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' $connect; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+    $e = fn(string $s) => htmlspecialchars($s, ENT_QUOTES, 'UTF-8');
+    $csrf = $e($vars['csrf'] ?? '');
+    require __DIR__ . '/../views/' . $view . '.php';
+}
+
+// ---------- 会话 ----------
+
+function put_cookie(string $name, string $value, int $expires = 0): void
+{
+    setcookie($name, $value, ['expires' => $expires, 'path' => '/', 'secure' => true, 'httponly' => true, 'samesite' => 'Lax']);
+}
+
+function session(string $kind): ?array
+{
+    static $memo = [];
+    if (array_key_exists($kind, $memo)) {
+        return $memo[$kind];
+    }
+    $sid = $_COOKIE[$kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE] ?? '';
+    if (!is_string($sid) || !preg_match('/^[0-9a-f]{64}$/D', $sid)) {
+        return $memo[$kind] = null;
+    }
+    $t = now();
+    $idle = $kind === 'admin' ? 900 : 1800;
+    $s = row('SELECT s.*, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=? AND s.kind=? AND s.seen>? AND s.created>?',
+        [hash('sha256', $sid), $kind, $t - $idle, $t - 43200]);
+    if ($s && $s['seen'] < $t - 30) {
+        q('UPDATE sessions SET seen=? WHERE id=?', [$t, $s['id']]);
+    }
+    return $memo[$kind] = $s;
+}
+
+function csrf(string $kind): string
+{
+    return hash_hmac('sha256', 'csrf|' . (session($kind)['id'] ?? ''), (string)meta('secret'));
+}
+
+function pre_csrf(): string
+{
+    $v = $_COOKIE[PRE_COOKIE] ?? '';
+    if (!is_string($v) || !preg_match('/^[0-9a-f]{32}$/D', $v)) {
+        $v = bin2hex(random_bytes(16));
+        put_cookie(PRE_COOKIE, $v);
+    }
+    return hash_hmac('sha256', 'pre|' . $v, (string)meta('secret'));
+}
+
+function check_origin(string $expected): void
+{
+    if (($_SERVER['HTTP_ORIGIN'] ?? '') !== LG_ORIGIN || !hash_equals($expected, $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '')) {
+        throw new HttpError(403, '页面已过期，请刷新后重试');
+    }
+}
+
+function need(string $kind, bool $write = false): array
+{
+    $s = session($kind) ?? throw new HttpError(401, '请先登录');
+    if ($write) {
+        check_origin(csrf($kind));
+    }
+    return $s;
+}
+
+/** 连续失败 5 次冷却 15 分钟。先计失败再验密，避免并发绕过。 */
+function attempt(array $keys): void
+{
+    tx(function () use ($keys) {
+        $t = now();
+        foreach ($keys as $k) {
+            $a = row('SELECT * FROM login_attempts WHERE k=?', [$k]);
+            if ($a && $a['until'] > $t) {
+                throw new HttpError(429, '尝试次数过多，请稍后再试', $a['until'] - $t);
+            }
+        }
+        foreach ($keys as $k) {
+            $a = row('SELECT * FROM login_attempts WHERE k=?', [$k]);
+            $n = (!$a || $a['until'] > 0 ? 0 : $a['fails']) + 1;
+            q('INSERT INTO login_attempts(k,fails,until,last) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET fails=excluded.fails, until=excluded.until, last=excluded.last',
+                [$k, $n, $n >= 5 ? $t + 900 : 0, $t]);
+        }
+    });
+}
+
+function login(string $kind): void
+{
+    check_origin(pre_csrf());
+    $d = body_json();
+    $pw = $d['password'] ?? '';
+    $name = $kind === 'admin' ? str_in($d, 'username', 64) : 'visitor';
+    if (!is_string($pw) || strlen($pw) > 72) {
+        throw new HttpError(403, '登录失败');
+    }
+    $src = source_key(client_ip());
+    $keys = ["$kind|src|$src"];
+    if ($kind === 'admin') {
+        $keys[] = 'admin|user|' . hash('sha256', $name);
+    }
+    attempt($keys);
+    $u = row('SELECT * FROM users WHERE username=? AND kind=?', [$name, $kind]);
+    // 账号不存在也做一次等价计算，避免时间差
+    $ok = password_verify($pw, $u['hash'] ?? '$2y$10$7EqJtq98hPqEX7fNZaFWoOhi5l8r1Xq0kC9pQ5m1m9y5pP6n1vQ2W');
+    if (!$u || !$ok) {
+        audit("login:$kind", 'fail', $src);
+        throw new HttpError(403, '登录失败');
+    }
+    $sid = bin2hex(random_bytes(32));
+    $cookie = $kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE;
+    tx(function () use ($keys, $u, $kind, $sid, $cookie, $src, $pw) {
+        foreach ($keys as $k) {
+            q('DELETE FROM login_attempts WHERE k=?', [$k]);
+        }
+        if (is_string($_COOKIE[$cookie] ?? null)) {
+            q('DELETE FROM sessions WHERE id=?', [hash('sha256', $_COOKIE[$cookie])]);
+        }
+        if (password_needs_rehash($u['hash'], PASSWORD_DEFAULT)) {
+            q('UPDATE users SET hash=? WHERE id=?', [password_hash($pw, PASSWORD_DEFAULT), $u['id']]);
+        }
+        q('INSERT INTO sessions(id,kind,user_id,created,seen) VALUES(?,?,?,?,?)', [hash('sha256', $sid), $kind, $u['id'], now(), now()]);
+        audit("login:$kind", 'ok', $src, $u['username']);
+    });
+    put_cookie($cookie, $sid);
+    put_cookie(PRE_COOKIE, '', 1);
+    json_out(['ok' => true]);
+}
+
+function logout(string $kind): void
+{
+    $s = need($kind, true);
+    q('DELETE FROM sessions WHERE id=?', [$s['id']]);
+    put_cookie($kind === 'admin' ? ADMIN_COOKIE : VISITOR_COOKIE, '', 1);
+    json_out(['ok' => true]);
+}
+
+function check_password(string $pw): void
+{
+    if (mb_strlen($pw) < 9 || strlen($pw) > 72) {
+        throw new HttpError(400, '密码须为 9 至 72 字节');
+    }
+}
+
+function set_password(int $id, string $pw): void
+{
+    check_password($pw);
+    tx(function () use ($id, $pw) {
+        q('UPDATE users SET hash=? WHERE id=?', [password_hash($pw, PASSWORD_DEFAULT), $id]);
+        q('DELETE FROM sessions WHERE user_id=?', [$id]);
+    });
+}
+
+// ---------- 节点与签票 ----------
+
+function visible_nodes(): array
+{
+    return q("SELECT id, CASE WHEN alias!='' THEN alias ELSE name END AS alias, region, line, domain, sort FROM nodes
+        WHERE selected=1 AND enabled=1 AND domain IS NOT NULL ORDER BY sort, alias")->fetchAll();
+}
+
+function all_nodes(): array
+{
+    return q('SELECT * FROM nodes ORDER BY selected DESC, sort, name')->fetchAll();
+}
+
+function key_file(string $id): string
+{
+    if (!valid_node_id($id)) {
+        throw new HttpError(400, '节点 ID 无效');
+    }
+    return LG_KEYS . "/nodes/$id.key";
+}
+
+function make_ticket(string $node, string $act, int $ttl, array $extra = []): array
+{
+    $keys = read_keys(key_file($node));
+    if (!$keys) {
+        throw new HttpError(503, '节点尚未配对');
+    }
+    $t = now();
+    $c = ['iss' => LG_ORIGIN, 'aud' => $node, 'act' => $act, 'jti' => bin2hex(random_bytes(16)), 'iat' => $t, 'exp' => $t + $ttl] + $extra;
+    return [sign($c, $keys), $c];
+}
+
+function issue_tickets(array $d, string $ip): array
+{
+    $act = $d['action'] ?? null;
+    $ids = $d['nodes'] ?? null;
+    if (!in_array($act, ['probe', 'speed', 'check'], true) || !is_array($ids) || !array_is_list($ids) || !$ids
+        || count($ids) > ($act === 'probe' ? 10 : 1) || array_diff(array_keys($d), ['action', 'nodes', 'check'])) {
+        throw new HttpError(400, '请求无效');
+    }
+    foreach ($ids as $id) {
+        if (!is_string($id) || !valid_node_id($id)) {
+            throw new HttpError(400, '请求无效');
+        }
+    }
+    $extra = [];
+    if ($act === 'check') {
+        $chk = $d['check'] ?? '';
+        if (!in_array($chk, ['loss', 'route', 'mtr', 'isp:all', 'isp:telecom', 'isp:unicom', 'isp:mobile'], true)) {
+            throw new HttpError(400, '诊断类型无效');
+        }
+        $extra = ['chk' => $chk];
+    }
+    $src = source_key($ip);
+    return tx(function () use ($act, $ids, $extra, $src) {
+        $ids = array_values(array_unique($ids));
+        foreach ($ids as $id) {
+            if (!row('SELECT 1 FROM nodes WHERE id=? AND enabled=1 AND selected=1 AND domain IS NOT NULL', [$id])) {
+                throw new HttpError(404, '节点不可用');
+            }
+        }
+        $t = now();
+        if ($act === 'speed') {
+            // 每张测速票占用 80 秒全站名额，到期自动回收
+            $busy = q("SELECT ts FROM tickets WHERE action='speed' AND ts>? ORDER BY ts", [$t - 80])->fetchAll();
+            if (count($busy) >= 3) {
+                throw new HttpError(429, '当前测速人数较多，请稍后再试', max(1, $busy[0]['ts'] + 80 - $t));
+            }
+            rate('speed', $src, [60 => 1, 3600 => 6], 15);
+        } else {
+            rate($act, $src, [60 => $act === 'check' ? 4 : 12]);
+        }
+        $out = [];
+        foreach ($ids as $id) {
+            [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30, $extra);
+            q('INSERT INTO tickets(jti,action,node,src,ts,exp) VALUES(?,?,?,?,?,?)', [$c['jti'], $act, $id, $src, $t, $c['exp']]);
+            $out[$id] = $jwt;
+        }
+        if ($act !== 'probe') {
+            audit("ticket:$act", 'ok', $src, $ids[0]);
+        }
+        return $out;
+    });
+}
+
+// ---------- 对外 HTTPS ----------
+
+/** 固定 HTTPS、校验证书、禁重定向、限制响应大小。 */
+function https_call(string $url, array $headers = [], ?string $body = null, array $resolve = []): string
+{
+    $buf = '';
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_PROTOCOLS_STR => 'https', CURLOPT_FOLLOWLOCATION => false, CURLOPT_CONNECTTIMEOUT => 3, CURLOPT_TIMEOUT => 10,
+        CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2, CURLOPT_PROXY => '', CURLOPT_USERAGENT => 'lookingglass-controller',
+        CURLOPT_HTTPHEADER => $headers, CURLOPT_RESOLVE => $resolve,
+        CURLOPT_WRITEFUNCTION => function ($ch, $s) use (&$buf) {
+            $buf .= $s;
+            return strlen($buf) > 4 * MIB ? 0 : strlen($s);
+        },
+    ]);
+    if ($body !== null) {
+        curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body]);
+    }
+    $ok = curl_exec($ch);
+    $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    if ($ok === false) {
+        throw new RuntimeException('连接失败：' . curl_strerror(curl_errno($ch)));
+    }
+    if ($code !== 200) {
+        throw new RuntimeException("返回状态 $code");
+    }
+    return $buf;
+}
+
+/** 解析节点域名并固定到已校验的公网地址。 */
+function pin_domain(string $domain): array
+{
+    $ips = array_merge(array_column(@dns_get_record($domain, DNS_A) ?: [], 'ip'), array_column(@dns_get_record($domain, DNS_AAAA) ?: [], 'ipv6'));
+    if (!$ips) {
+        throw new RuntimeException('域名没有解析记录');
+    }
+    foreach ($ips as $ip) {
+        if (!public_ip($ip)) {
+            throw new RuntimeException('域名解析到非公网地址');
+        }
+    }
+    // 主站容器通常没有 IPv6 出口，优先 IPv4
+    $v4 = array_values(array_filter($ips, fn($i) => !str_contains($i, ':')));
+    $pick = $v4 ?: array_map(fn($i) => "[$i]", $ips);
+    return ["$domain:443:" . implode(',', $pick)];
+}
+
+function health_check(string $id): array
+{
+    $n = row('SELECT * FROM nodes WHERE id=?', [$id]) ?? throw new HttpError(404, '节点不存在');
+    $ok = false;
+    try {
+        if (!$n['domain']) {
+            throw new RuntimeException('尚未填写域名');
+        }
+        $keys = read_keys(key_file($id));
+        if (!$keys) {
+            throw new RuntimeException('尚未生成配对密钥');
+        }
+        $nonce = bin2hex(random_bytes(16));
+        [$jwt] = make_ticket($id, 'health', 30, ['nonce' => $nonce]);
+        $r = json_decode(https_call("https://{$n['domain']}/api/health", ["X-LG-Ticket: $jwt", 'Content-Type: application/json'], '{}', pin_domain($n['domain'])), true);
+        try {
+            $c = verify((string)($r['proof'] ?? ''), $keys, $id, LG_ORIGIN);
+        } catch (HttpError) {
+            throw new RuntimeException('节点签名不匹配');
+        }
+        if (!hash_equals($nonce, (string)($c['nonce'] ?? ''))) {
+            throw new RuntimeException('挑战值不匹配');
+        }
+        if (($c['proto'] ?? 0) !== LG_PROTO) {
+            throw new RuntimeException('协议版本不一致，请更新节点');
+        }
+        $ok = true;
+        $msg = '正常' . (($c['speed'] ?? false) ? '' : '，测速开关关闭');
+        // 新密钥验证通过后丢弃旧密钥
+        if (count($keys) > 1) {
+            write_keys($id, array_slice($keys, 0, 1, true));
+        }
+    } catch (RuntimeException $e) {
+        $msg = $e->getMessage();
+    }
+    q('UPDATE nodes SET health_at=?, health_ok=?, health_msg=? WHERE id=?', [now(), (int)$ok, $msg, $id]);
+    return ['ok' => $ok, 'msg' => $msg];
+}
+
+function write_keys(string $id, array $keys): void
+{
+    $file = key_file($id);
+    $txt = '';
+    foreach ($keys as $kid => $k) {
+        $txt .= $kid . ':' . bin2hex($k) . "\n";
+    }
+    $tmp = $file . '.' . bin2hex(random_bytes(4));
+    $old = umask(0027);
+    $ok = @file_put_contents($tmp, $txt) === strlen($txt) && rename($tmp, $file);
+    umask($old);
+    if (!$ok) {
+        @unlink($tmp);
+        throw new HttpError(503, '密钥目录不可写');
+    }
+}
+
+/** 生成新密钥。旧密钥保留到下次健康检查通过，节点须立即换用新密钥。 */
+function pair(string $id): string
+{
+    $kid = 'k' . dechex(now());
+    $new = [$kid => random_bytes(32)];
+    write_keys($id, $new + array_slice(read_keys(key_file($id)), 0, 1, true));
+    q('UPDATE nodes SET enabled=0, health_ok=0, health_msg=?, browser_at=NULL WHERE id=?', ['已换发密钥，等待节点更新', $id]);
+    return $kid . ':' . bin2hex($new[$kid]);
+}
+
+// ---------- Komari 同步 ----------
+
+/** 拉取并校验完整快照，任何异常都抛错，绝不返回部分结果。 */
+function komari_fetch(): array
+{
+    $h = ['Accept: application/json'];
+    $f = LG_KEYS . '/komari.token';
+    $tok = is_readable($f) ? trim((string)file_get_contents($f)) : '';
+    if ($tok !== '') {
+        $h[] = 'Authorization: Bearer ' . $tok;
+    }
+    $nodes = komari_parse(https_call(LG_KOMARI_URL . LG_KOMARI_PATH, $h));
+    // 在线状态来自另一个只读接口，取不到时保持未知
+    try {
+        $r = json_decode(https_call(LG_KOMARI_URL . '/api/rpc2', [...$h, 'Content-Type: application/json'],
+            '{"jsonrpc":"2.0","id":1,"method":"common:getNodesLatestStatus"}'), true);
+        foreach (is_array($r['result'] ?? null) ? $r['result'] : [] as $u => $s) {
+            if (isset($nodes[$u]) && is_bool($s['online'] ?? null)) {
+                $nodes[$u]['online'] = (int)$s['online'];
+            }
+        }
+    } catch (RuntimeException) {
+    }
+    return $nodes;
+}
+
+function komari_parse(string $json): array
+{
+    $r = json_decode($json, true);
+    $list = $r['data'] ?? null;
+    if (($r['status'] ?? '') !== 'success' || !is_array($list) || !array_is_list($list)) {
+        throw new RuntimeException('Komari 返回结构异常');
+    }
+    if (!$list) {
+        throw new RuntimeException('Komari 返回空列表，已忽略');
+    }
+    if (isset($r['total']) && (int)$r['total'] !== count($list)) {
+        throw new RuntimeException('Komari 分页未完成，已忽略');
+    }
+    $out = [];
+    foreach ($list as $n) {
+        $u = $n['uuid'] ?? null;
+        if (!is_string($u) || !preg_match('/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/D', $u) || isset($out[$u])) {
+            throw new RuntimeException('Komari UUID 无效或重复');
+        }
+        if (!is_string($n['name'] ?? null) || !is_string($n['group'] ?? '') || !is_string($n['region'] ?? '')) {
+            throw new RuntimeException('Komari 字段类型异常');
+        }
+        $out[$u] = ['uuid' => $u, 'name' => mb_substr($n['name'], 0, 100), 'grp' => mb_substr($n['group'] ?? '', 0, 60),
+            'region' => mb_substr($n['region'] ?? '', 0, 30), 'online' => null];
+    }
+    return $out;
+}
+
+/** 只更新已勾选节点的远端字段。$fetch 可注入以便测试。 */
+function sync_selected(string $who, ?callable $fetch = null): array
+{
+    $got = tx(function () {
+        if ((int)(meta('sync_lease') ?? 0) > now()) {
+            return false;
+        }
+        set_meta('sync_lease', (string)(now() + 60));
+        return true;
+    });
+    if (!$got) {
+        throw new HttpError(429, '同步正在进行', 10);
+    }
+    try {
+        $snap = ($fetch ?? 'komari_fetch')();
+        $n = tx(function () use ($snap) {
+            $n = 0;
+            foreach (q('SELECT * FROM nodes WHERE selected=1 AND source=?', [LG_KOMARI_SOURCE])->fetchAll() as $o) {
+                $s = $snap[$o['uuid']] ?? null;
+                if (!$s) {
+                    $miss = $o['missing'] + 1;
+                    // 连续两次完整快照都缺失才暂停，等待人工复核
+                    q('UPDATE nodes SET missing=?, enabled=CASE WHEN ?>=2 THEN 0 ELSE enabled END, review=CASE WHEN ?>=2 THEN 1 ELSE review END WHERE id=?',
+                        [$miss, $miss, $miss, $o['id']]);
+                    continue;
+                }
+                apply_remote($o['id'], $s);
+                $n++;
+            }
+            return $n;
+        });
+        q('INSERT INTO sync_runs(ts,who,ok,count) VALUES(?,?,1,?)', [now(), $who, $n]);
+        return ['ok' => true, 'count' => $n];
+    } catch (RuntimeException $e) {
+        q('INSERT INTO sync_runs(ts,who,ok,count,error) VALUES(?,?,0,0,?)', [now(), $who, mb_substr($e->getMessage(), 0, 200)]);
+        return ['ok' => false, 'count' => 0, 'error' => $e->getMessage()];
+    } finally {
+        set_meta('sync_lease', '0');
+    }
+}
+
+function apply_remote(string $id, array $s): void
+{
+    // 未知值保留上次有效数据
+    q("UPDATE nodes SET name=CASE WHEN ?!='' THEN ? ELSE name END, grp=CASE WHEN ?!='' THEN ? ELSE grp END,
+        region=CASE WHEN ?!='' THEN ? ELSE region END, online=COALESCE(?,online), fetched=?, missing=0 WHERE id=?",
+        [$s['name'], $s['name'], $s['grp'], $s['grp'], $s['region'], $s['region'], $s['online'], now(), $id]);
+}
+
+function select_node(array $s): string
+{
+    $o = row('SELECT id,selected FROM nodes WHERE source=? AND uuid=?', [LG_KOMARI_SOURCE, $s['uuid']]);
+    if ($o) {
+        if (!$o['selected']) {
+            q('UPDATE nodes SET selected=1, enabled=0, missing=0, review=0 WHERE id=?', [$o['id']]);
+        }
+        $id = $o['id'];
+    } else {
+        $id = 'n-' . substr(str_replace('-', '', $s['uuid']), 0, 12);
+        q('INSERT INTO nodes(id,source,uuid) VALUES(?,?,?)', [$id, LG_KOMARI_SOURCE, $s['uuid']]);
+    }
+    apply_remote($id, $s);
+    return $id;
+}
+
+function clean_domain(string $d): ?string
+{
+    $d = strtolower($d);
+    if ($d === '') {
+        return null;
+    }
+    if (strlen($d) > 200 || !preg_match('/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/D', $d) || 'https://' . $d === LG_ORIGIN) {
+        throw new HttpError(400, '域名无效');
+    }
+    return $d;
+}
+
+/** 保存本地字段。域名变化后须重新检查并启用。 */
+function save_node(string $id, array $f): void
+{
+    tx(function () use ($id, $f) {
+        $n = row('SELECT * FROM nodes WHERE id=?', [$id]) ?? throw new HttpError(404, '节点不存在');
+        $domain = array_key_exists('domain', $f) ? clean_domain($f['domain']) : $n['domain'];
+        if ($domain !== null && row('SELECT 1 FROM nodes WHERE domain=? AND id!=?', [$domain, $id])) {
+            throw new HttpError(409, '该域名已被其他节点使用');
+        }
+        q('UPDATE nodes SET alias=?, line=?, sort=?, domain=? WHERE id=?',
+            [$f['alias'] ?? $n['alias'], $f['line'] ?? $n['line'], $f['sort'] ?? $n['sort'], $domain, $id]);
+        if ($domain !== $n['domain']) {
+            q("UPDATE nodes SET enabled=0, health_ok=0, health_msg='', browser_at=NULL WHERE id=?", [$id]);
+        }
+    });
+}
+
+// ---------- 运维工作台接口 ----------
+
+/** 供自有运维工作台配对节点。需要独立令牌且来源在白名单内，不能启用节点。 */
+function ops_api(string $path): void
+{
+    $f = LG_KEYS . '/ops.token';
+    $tok = is_readable($f) ? trim((string)file_get_contents($f)) : '';
+    $ip = client_ip();
+    if (strlen($tok) < 32 || !in_array($ip, defined('LG_OPS_IPS') ? LG_OPS_IPS : [], true)) {
+        throw new HttpError(404, '不存在');
+    }
+    $k = 'ops|src|' . source_key($ip);
+    attempt([$k]);
+    if (!hash_equals($tok, $_SERVER['HTTP_X_LG_OPS'] ?? '')) {
+        audit('ops', 'fail', source_key($ip));
+        throw new HttpError(403, '拒绝访问');
+    }
+    q('DELETE FROM login_attempts WHERE k=?', [$k]);
+    $d = body_json();
+    if ($path === '/api/ops/health') {
+        json_out(health_check(str_in($d, 'id', 32)));
+        return;
+    }
+    $uuid = str_in($d, 'uuid', 36);
+    $domain = clean_domain(str_in($d, 'domain')) ?? throw new HttpError(400, '域名无效');
+    try {
+        $s = komari_fetch()[$uuid] ?? null;
+    } catch (RuntimeException $e) {
+        throw new HttpError(502, $e->getMessage());
+    }
+    if (!$s) {
+        throw new HttpError(404, 'Komari 中没有该机器');
+    }
+    $id = tx(fn() => select_node($s));
+    $fields = ['domain' => $domain];
+    foreach (['alias' => 60, 'line' => 60] as $key => $max) {
+        if (str_in($d, $key, $max) !== '') {
+            $fields[$key] = str_in($d, $key, $max);
+        }
+    }
+    save_node($id, $fields);
+    $key = pair($id);
+    audit('ops:pair', 'ok', source_key($ip), $id);
+    json_out(['id' => $id, 'key' => $key, 'origin' => LG_ORIGIN, 'proto' => LG_PROTO]);
+}
+
+// ---------- 管理接口 ----------
+
+function admin_api(string $op): void
+{
+    if ($op === 'state') {
+        method('GET');
+        need('admin');
+        json_out(admin_state());
+        return;
+    }
+    method('POST');
+    $s = need('admin', true);
+    $who = $s['username'];
+    $d = body_json();
+    $id = isset($d['id']) ? str_in($d, 'id', 32) : '';
+    $log = fn(string $detail = '') => audit("admin:$op", 'ok', $who, $detail ?: $id);
+    switch ($op) {
+        case 'preview':
+            try {
+                $snap = array_values(komari_fetch());
+            } catch (RuntimeException $e) {
+                throw new HttpError(502, $e->getMessage());
+            }
+            $sel = q('SELECT uuid FROM nodes WHERE selected=1 AND source=?', [LG_KOMARI_SOURCE])->fetchAll(PDO::FETCH_COLUMN);
+            $log((string)count($snap));
+            json_out(['nodes' => $snap, 'selected' => $sel]);
+            return;
+        case 'select':
+            $add = is_array($d['add'] ?? null) ? $d['add'] : [];
+            $rm = is_array($d['remove'] ?? null) ? $d['remove'] : [];
+            try {
+                $snap = $add ? komari_fetch() : [];
+            } catch (RuntimeException $e) {
+                throw new HttpError(502, $e->getMessage());
+            }
+            tx(function () use ($add, $rm, $snap) {
+                foreach ($add as $u) {
+                    if (!is_string($u) || !isset($snap[$u])) {
+                        throw new HttpError(409, '候选列表已变化，请重新预览');
+                    }
+                    select_node($snap[$u]);
+                }
+                foreach ($rm as $u) {
+                    q('UPDATE nodes SET selected=0, enabled=0 WHERE source=? AND uuid=?', [LG_KOMARI_SOURCE, (string)(is_string($u) ? $u : '')]);
+                }
+            });
+            $log('+' . count($add) . ' -' . count($rm));
+            break;
+        case 'sync':
+            $r = sync_selected($who);
+            $log();
+            json_out($r);
+            return;
+        case 'sync-pause':
+            set_meta('sync_paused', ($d['paused'] ?? false) === true ? '1' : '0');
+            $log(meta('sync_paused') === '1' ? '暂停' : '恢复');
+            break;
+        case 'node':
+            $sort = $d['sort'] ?? 0;
+            if (!is_int($sort) || abs($sort) > 9999) {
+                throw new HttpError(400, '排序须为整数');
+            }
+            save_node($id, ['alias' => str_in($d, 'alias', 60), 'line' => str_in($d, 'line', 60), 'sort' => $sort, 'domain' => str_in($d, 'domain')]);
+            $log();
+            break;
+        case 'pair':
+            row('SELECT 1 FROM nodes WHERE id=?', [$id]) ?? throw new HttpError(404, '节点不存在');
+            $key = pair($id);
+            $log();
+            json_out(['key' => $key, 'origin' => LG_ORIGIN]);
+            return;
+        case 'health':
+            $r = health_check($id);
+            $log();
+            json_out($r);
+            return;
+        case 'probe': // 启用前的浏览器直连测试
+            row('SELECT 1 FROM nodes WHERE id=? AND domain IS NOT NULL', [$id]) ?? throw new HttpError(400, '尚未填写域名');
+            json_out(['ticket' => make_ticket($id, 'probe', 60)[0]]);
+            return;
+        case 'browser-ok':
+            q('UPDATE nodes SET browser_at=? WHERE id=?', [now(), $id]);
+            $log();
+            break;
+        case 'enable':
+            $on = ($d['on'] ?? false) === true;
+            tx(function () use ($id, $on) {
+                $n = row('SELECT * FROM nodes WHERE id=?', [$id]) ?? throw new HttpError(404, '节点不存在');
+                if ($on) {
+                    if (!$n['selected'] || !$n['domain']) {
+                        throw new HttpError(409, '节点未勾选或未填写域名');
+                    }
+                    if (!$n['health_ok'] || $n['health_at'] < now() - 900) {
+                        throw new HttpError(409, '请先通过身份校验（15 分钟内有效）');
+                    }
+                    if (!$n['browser_at'] || $n['browser_at'] < now() - 900) {
+                        throw new HttpError(409, '请先通过浏览器直连测试（15 分钟内有效）');
+                    }
+                }
+                q('UPDATE nodes SET enabled=?, review=CASE WHEN ?=1 THEN 0 ELSE review END WHERE id=?', [(int)$on, (int)$on, $id]);
+            });
+            $log($id . ($on ? ' 启用' : ' 停用'));
+            break;
+        case 'rebind':
+            $uuid = str_in($d, 'uuid', 36);
+            try {
+                $s2 = komari_fetch()[$uuid] ?? throw new HttpError(404, 'Komari 中没有该 UUID');
+            } catch (HttpError $e) {
+                throw $e;
+            } catch (RuntimeException $e) {
+                throw new HttpError(502, $e->getMessage());
+            }
+            tx(function () use ($id, $uuid, $s2) {
+                if (row('SELECT 1 FROM nodes WHERE source=? AND uuid=? AND id!=?', [LG_KOMARI_SOURCE, $uuid, $id])) {
+                    throw new HttpError(409, '该 UUID 已绑定其他节点');
+                }
+                q('UPDATE nodes SET uuid=?, enabled=0, review=0 WHERE id=?', [$uuid, $id]);
+                apply_remote($id, $s2);
+            });
+            $log("$id $uuid");
+            break;
+        case 'account':
+            $u = row('SELECT * FROM users WHERE id=?', [(int)($d['uid'] ?? 0)]) ?? throw new HttpError(404, '账号不存在');
+            $pw = $d['password'] ?? '';
+            if (!is_string($pw)) {
+                throw new HttpError(400, '密码无效');
+            }
+            if ($pw !== '') {
+                check_password($pw);
+            }
+            if ($u['kind'] === 'admin') {
+                $name = str_in($d, 'username', 64);
+                $mail = str_in($d, 'email', 120);
+                if (!preg_match('/^[A-Za-z0-9_.-]{2,64}$/D', $name) || ($mail !== '' && !filter_var($mail, FILTER_VALIDATE_EMAIL))) {
+                    throw new HttpError(400, '账号或邮箱无效');
+                }
+                if (row('SELECT 1 FROM users WHERE username=? AND id!=?', [$name, $u['id']])) {
+                    throw new HttpError(409, '账号已存在');
+                }
+                q('UPDATE users SET username=?, email=? WHERE id=?', [$name, $mail, $u['id']]);
+            }
+            if ($pw !== '') {
+                set_password($u['id'], $pw);
+            }
+            $log($u['kind'] . ($pw !== '' ? ' 改密' : ''));
+            break;
+        default:
+            throw new HttpError(404, '不存在');
+    }
+    json_out(['ok' => true]);
+}
+
+function admin_state(): array
+{
+    return [
+        'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id']))], all_nodes()),
+        'runs' => q('SELECT ts,who,ok,count,error FROM sync_runs ORDER BY id DESC LIMIT 10')->fetchAll(),
+        'paused' => meta('sync_paused') === '1',
+        'users' => q('SELECT id,kind,username,email FROM users ORDER BY id')->fetchAll(),
+        'audit' => q('SELECT ts,who,action,status,detail FROM audit ORDER BY id DESC LIMIT 30')->fetchAll(),
+        'komari' => LG_KOMARI_URL,
+        'now' => now(),
+    ];
+}

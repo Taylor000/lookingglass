@@ -1,0 +1,15 @@
+.git
+VERSION
+.gitignore
+.dockerignore
+config.php
+config.dist.php
+*.md
+!LICENSE.md
+Dockerfile.lite
+gateway.conf
+scripts
+tests
+screenshot.png
+state
+secrets

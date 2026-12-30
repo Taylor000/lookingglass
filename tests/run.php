@@ -1,0 +1,107 @@
+<?php declare(strict_types=1);
+// 在一次性容器内运行：模拟时钟验证限额、票据与同步规则
+require '/app/lib/core.php';
+require '/app/lib/node.php';
+require '/app/lib/controller.php';
+const LG_ROLE = 'node';
+const LG_ORIGIN = 'https://lg.test';
+const LG_NODE_ID = 'n-a';
+const LG_SPEED_ENABLED = true;
+const LG_KOMARI_SOURCE = 'k.test';
+date_default_timezone_set('Asia/Shanghai');
+$pass = $fail = 0;
+function ok(string $name, bool $c): void { global $pass, $fail; $c ? $pass++ : $fail++; echo $c ? '通过 ' : '失败 ', $name, "\n"; }
+function code(callable $f): int { try { $f(); return 200; } catch (HttpError $e) { return $e->status; } }
+function at(string $t): void { $GLOBALS['LG_NOW'] = strtotime($t); }
+function c(string $act = 'speed'): array { return ['jti' => bin2hex(random_bytes(16)), 'act' => $act, 'exp' => now() + 30]; }
+function done(): void { q("UPDATE leases SET phase='done'"); }
+function clean(): void { foreach (['events', 'leases', 'usage', 'tickets'] as $t) q("DELETE FROM $t"); }
+
+ok('公网判断', public_ip('8.8.8.8') && public_ip('2606:4700::1') && !array_filter(['10.1.1.1', '127.0.0.1', '169.254.169.254', '100.64.0.1', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '224.0.0.1', 'x', '2001:db8::1'], 'public_ip'));
+ok('IPv4 映射规范化', norm_ip('::ffff:1.2.3.4') === '1.2.3.4');
+ok('同 /64 归并', source_key('2606:4700:1:2::1') === source_key('2606:4700:1:2:ffff::9') && source_key('2606:4700:1:2::1') !== source_key('2606:4700:1:3::1'));
+
+at('2026-03-10 10:00:00');
+ok('首次测速', code(fn() => start_speed(c(), '8.8.8.8')) === 200);
+ok('并发拒绝', code(fn() => start_speed(c(), '9.9.9.9')) === 429);
+done();
+at('2026-03-10 10:01:59');
+ok('119 秒拒绝', code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+at('2026-03-10 10:02:00');
+ok('120 秒放行', code(fn() => start_speed(c(), '8.8.8.8')) === 200); done();
+at('2026-03-10 10:04:00');
+start_speed(c(), '8.8.8.8'); done();
+at('2026-03-10 10:30:00');
+ok('小时第 4 次拒绝', code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+at('2026-03-10 11:00:00');
+ok('滚动小时恢复', code(fn() => start_speed(c(), '8.8.8.8')) === 200); done();
+at('2026-03-10 13:00:00'); start_speed(c(), '8.8.8.8'); done();
+at('2026-03-10 15:00:00'); start_speed(c(), '8.8.8.8'); done();
+at('2026-03-10 23:59:59');
+ok('自然日第 7 次拒绝', code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+at('2026-03-11 00:00:00');
+ok('跨日恢复', code(fn() => start_speed(c(), '8.8.8.8')) === 200); done();
+
+clean(); at('2026-03-10 08:00:00');
+for ($i = 1; $i <= 12; $i++) { start_speed(c(), "8.8.4.$i"); done(); }
+ok('每日 12 场后拒绝', code(fn() => start_speed(c(), '8.8.4.99')) === 429);
+ok('预扣 80 MiB', budget()['day_left'] === (1024 - 960) * MIB && budget()['warn']);
+clean(); at('2026-03-31 12:00:00');
+q('INSERT INTO usage VALUES(?,?,1)', ['P2026-03-01', 20480 * MIB - 80 * MIB + 1]);
+ok('周期额度不足拒绝', code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+at('2026-04-01 00:00:00');
+ok('新周期恢复', code(fn() => start_speed(c(), '8.8.8.8')) === 200);
+
+clean(); $t = c();
+start_speed($t, '8.8.8.8'); done();
+ok('重复兑换拒绝', code(fn() => start_speed($t, '7.7.7.7')) === 403);
+
+$k = ['a1' => random_bytes(32)]; $k2 = ['a1' => random_bytes(32)];
+$mk = fn($aud, $ttl, $key) => sign(['iss' => LG_ORIGIN, 'aud' => $aud, 'act' => 'speed', 'jti' => bin2hex(random_bytes(16)), 'iat' => now(), 'exp' => now() + $ttl], $key);
+ok('有效票', code(fn() => verify($mk('n-a', 30, $k), $k, LG_ORIGIN, 'n-a')) === 200);
+ok('其他节点的票', code(fn() => verify($mk('n-b', 30, $k), $k, LG_ORIGIN, 'n-a')) === 403);
+ok('错误密钥', code(fn() => verify($mk('n-a', 30, $k2), $k, LG_ORIGIN, 'n-a')) === 403);
+ok('过长有效期', code(fn() => verify($mk('n-a', 3600, $k), $k, LG_ORIGIN, 'n-a')) === 403);
+$old = $mk('n-a', 30, $k); $GLOBALS['LG_NOW'] += 40;
+ok('过期票', code(fn() => verify($old, $k, LG_ORIGIN, 'n-a')) === 403);
+$none = rtrim(strtr(base64_encode('{"alg":"none","kid":"a1"}'), '+/', '-_'), '=') . '.e30.';
+ok('alg none', code(fn() => verify($none, $k, LG_ORIGIN, 'n-a')) === 403);
+
+clean();
+for ($i = 0; $i < 2; $i++) { start_check(c('check'), '8.8.8.8', 'loss'); }
+ok('诊断并发 2', code(fn() => start_check(c('check'), '9.9.9.9', 'loss')) === 429);
+q('DELETE FROM leases');
+ok('诊断每分钟 2 次', code(fn() => start_check(c('check'), '8.8.8.8', 'loss')) === 429);
+
+// 登录冷却
+for ($i = 0; $i < 5; $i++) attempt(['x']);
+ok('第 6 次登录冷却', code(fn() => attempt(['x'])) === 429);
+$GLOBALS['LG_NOW'] += 901;
+ok('冷却后恢复', code(fn() => attempt(['x'])) === 200);
+
+// Komari 同步
+$u = fn(int $i) => sprintf('%08d-0000-4000-8000-000000000000', $i);
+$snap = fn(array $names) => komari_parse(json_encode(['status' => 'success', 'data' => array_map(fn($i, $n) => ['uuid' => $u($i), 'name' => $n, 'group' => 'G', 'region' => 'JP'], array_keys($names), $names)]));
+$s = $snap([1 => '同名', 2 => '同名', 3 => '丙']);
+$a = select_node($s[$u(1)]); $b = select_node($s[$u(2)]);
+ok('重名不合并、默认不启用', $a !== $b && !val('SELECT SUM(enabled) FROM nodes'));
+save_node($a, ['domain' => 'a.test.com', 'alias' => '别名']);
+ok('域名冲突', code(fn() => save_node($b, ['domain' => 'a.test.com'])) === 409);
+q('UPDATE nodes SET enabled=1 WHERE id=?', [$a]);
+ok('访客只见已启用', count(visible_nodes()) === 1);
+$sync = fn(callable $f) => sync_selected('t', $f);
+$sync(fn() => $snap([1 => '改名', 3 => '丙']));
+$n = row('SELECT * FROM nodes WHERE id=?', [$a]);
+ok('改名同步且不覆盖本地字段', $n['name'] === '改名' && $n['alias'] === '别名' && $n['domain'] === 'a.test.com' && $n['enabled'] === 1);
+ok('未勾选不入库', !row('SELECT 1 FROM nodes WHERE uuid=?', [$u(3)]));
+foreach (['[]', '{"status":"success","data":[]}', '{"status":"error"}', '{"status":"success","total":9,"data":[{"uuid":"' . $u(1) . '","name":"a"}]}', 'x'] as $bad) $sync(fn() => komari_parse($bad));
+ok('异常返回不算缺失', val('SELECT missing FROM nodes WHERE id=?', [$a]) === 0);
+$sync(fn() => $snap([3 => '丙']));
+ok('缺失一次仍启用', val('SELECT enabled FROM nodes WHERE id=?', [$a]) === 1);
+$sync(fn() => $snap([3 => '丙']));
+$n = row('SELECT * FROM nodes WHERE id=?', [$a]);
+ok('缺失两次暂停待复核', $n['enabled'] === 0 && $n['review'] === 1);
+$sync(fn() => $snap([1 => '改名', 2 => 'x']));
+ok('恢复后不自动启用', val('SELECT enabled FROM nodes WHERE id=?', [$a]) === 0);
+echo "\n通过 {$pass}，失败 {$fail}\n";
+exit($fail ? 1 : 0);
