@@ -58,7 +58,7 @@ function nodeCard(n) {
   const [sort, s] = input('排序', String(n.sort), 'col-md-2')
   sort.type = 'number'
   alias.placeholder = n.name
-  const badge = !n.selected ? ['已取消勾选', 'secondary'] : n.review ? ['待复核', 'warning'] : n.enabled ? ['已启用', 'success'] : ['待部署', 'secondary']
+  const badge = n.review ? ['待复核', 'warning'] : n.enabled ? ['已启用', 'success'] : ['待部署', 'secondary']
   const keyBox = el('div', { class: 'small mt-2' })
   return el('div', { class: 'border rounded p-3 mb-3' },
     el('div', { class: 'd-flex flex-wrap gap-2 align-items-center mb-2' },
@@ -89,7 +89,15 @@ function nodeCard(n) {
         if (!u || u === n.uuid) return null
         await post('rebind', { id: n.id, uuid: u.trim() })
         return '已重新绑定'
-      })),
+      }),
+      btn('移除', async () => {
+        if (!confirm(`从列表移除「${n.name}」？会立即下架，以后可在“服务器同步”里重新勾选。\n已安装的节点程序不会自动卸载，需在 VPS 工作台执行“卸载测速节点”。`)) return null
+        await post('select', { remove: [n.uuid] })
+        picked.delete(n.uuid)
+        saved.delete(n.uuid)
+        drawCand()
+        return '已移除'
+      }, 'btn-outline-danger')),
     keyBox)
 }
 
@@ -110,9 +118,10 @@ function options(sel, label, vals) {
 
 async function refresh() {
   S = await api('/kidding/api/state')
+  const nodes = S.nodes.filter((n) => n.selected)
   $('#komari').textContent = S.komari
   $('#pause').textContent = S.paused ? '恢复同步' : '暂停同步'
-  $('#nodes').replaceChildren(...(S.nodes.length ? S.nodes.map(nodeCard) : [el('p', { class: 'text-muted mb-0' }, '还没有节点，请先在下方预览并勾选机器。')]))
+  $('#nodes').replaceChildren(...(nodes.length ? nodes.map(nodeCard) : [el('p', { class: 'text-muted mb-0' }, '还没有节点，请先在下方预览并勾选机器。')]))
   $('#runs').replaceChildren(...(S.runs.length ? S.runs.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', { class: 'wrap' }, r.ok ? `成功，${r.count} 台` : `失败：${r.error}`)))
     : [el('tr', {}, el('td', { class: 'text-muted' }, '暂无记录'))]))
   $('#audit').replaceChildren(...S.audit.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', {}, r.action), el('td', {}, r.status), el('td', { class: 'wrap' }, r.detail))))

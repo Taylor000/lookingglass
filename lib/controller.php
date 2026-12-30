@@ -554,6 +554,8 @@ function save_node(string $id, array $f): void
     tx(function () use ($id, $f) {
         $n = row('SELECT * FROM nodes WHERE id=?', [$id]) ?? throw new HttpError(404, '节点不存在');
         $domain = array_key_exists('domain', $f) ? clean_domain($f['domain']) : $n['domain'];
+        // 已移除的机器不再占用域名
+        q('UPDATE nodes SET domain=NULL, health_ok=0, browser_at=NULL WHERE domain=? AND id!=? AND selected=0', [$domain, $id]);
         if ($domain !== null && row('SELECT 1 FROM nodes WHERE domain=? AND id!=?', [$domain, $id])) {
             throw new HttpError(409, '该域名已被其他节点使用');
         }
