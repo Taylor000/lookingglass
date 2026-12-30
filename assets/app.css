@@ -6,3 +6,4 @@
 td, th { white-space: nowrap; }
 td.wrap { white-space: normal; }
 code.key { word-break: break-all; }
+.log { max-height: 260px; overflow: auto; font-size: .8rem; white-space: pre-wrap; word-break: break-all; }

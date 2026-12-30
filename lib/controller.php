@@ -32,13 +32,15 @@ function controller_route(string $path): void
             return;
         case '/api/ops/pair':
         case '/api/ops/health':
+        case '/api/ops/jobs':
+        case '/api/ops/progress':
             method('POST');
             ops_api($path);
             return;
         case '/kidding':
             method('GET');
             session()
-                ? page('admin', ['csrf' => csrf()], array_filter(array_column(all_nodes(), 'domain')))
+                ? page('admin', ['csrf' => csrf()], ['*'])
                 : page('admin-login', ['csrf' => pre_csrf()]);
             return;
         case '/kidding/login':
@@ -77,7 +79,8 @@ function asset(string $name): void
 
 function page(string $view, array $vars, array $domains = []): void
 {
-    $connect = implode(' ', array_map(fn($d) => 'https://' . $d, $domains));
+    // 管理页会测试刚填写的域名，允许任意 HTTPS
+    $connect = $domains === ['*'] ? 'https:' : implode(' ', array_map(fn($d) => 'https://' . $d, $domains));
     header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' $connect; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
     header('Content-Type: text/html; charset=utf-8');
     header('Cache-Control: no-store');
@@ -579,13 +582,24 @@ function ops_api(string $path): void
         throw new HttpError(404, '不存在');
     }
     $k = 'ops|src|' . source_key($ip);
-    attempt([$k]);
+    if ((int)val('SELECT until FROM login_attempts WHERE k=?', [$k]) > now()) {
+        throw new HttpError(429, '尝试次数过多，请稍后再试', 60);
+    }
     if (!hash_equals($tok, $_SERVER['HTTP_X_LG_OPS'] ?? '')) {
+        attempt([$k]);
         audit('ops', 'fail', source_key($ip));
         throw new HttpError(403, '拒绝访问');
     }
-    q('DELETE FROM login_attempts WHERE k=?', [$k]);
-    $d = body_json();
+    $d = body_json(16384);
+    if ($path === '/api/ops/jobs') {
+        json_out(['job' => claim_job()]);
+        return;
+    }
+    if ($path === '/api/ops/progress') {
+        job_progress($d);
+        json_out(['ok' => true]);
+        return;
+    }
     if ($path === '/api/ops/health') {
         json_out(health_check(str_in($d, 'id', 32)));
         return;
@@ -611,6 +625,71 @@ function ops_api(string $path): void
     $key = pair($id);
     audit('ops:pair', 'ok', source_key($ip), $id);
     json_out(['id' => $id, 'key' => $key, 'origin' => LG_ORIGIN, 'proto' => LG_PROTO]);
+}
+
+// ---------- 部署任务 ----------
+// 管理页写入队列，由运维工作台主动领取执行并回报进度，主站不持有任何 SSH 权限。
+
+function create_job(string $id, string $kind, int $billing): string
+{
+    return tx(function () use ($id, $kind, $billing) {
+        $n = row('SELECT * FROM nodes WHERE id=? AND selected=1', [$id]) ?? throw new HttpError(404, '节点不存在');
+        if ($kind === 'deploy' && !$n['domain']) {
+            throw new HttpError(400, '请先填写节点域名');
+        }
+        expire_jobs();
+        if (row("SELECT 1 FROM jobs WHERE node=? AND status IN('queued','running')", [$id])) {
+            throw new HttpError(409, '该节点已有任务在执行');
+        }
+        $job = bin2hex(random_bytes(12));
+        q("INSERT INTO jobs(id,node,kind,params,status,created,updated) VALUES(?,?,?,?,'queued',?,?)",
+            [$job, $id, $kind, json_encode(['billing_day' => $billing]), now(), now()]);
+        if ($kind === 'uninstall') {
+            q("UPDATE nodes SET enabled=0, health_ok=0, health_msg='' WHERE id=?", [$id]);
+        }
+        return $job;
+    });
+}
+
+/** 工作台失联时不让任务一直挂起。 */
+function expire_jobs(): void
+{
+    q("UPDATE jobs SET status='failed', error='VPS 工作台没有响应，请确认它在运行后重试' WHERE status='queued' AND created<?", [now() - 60]);
+    q("UPDATE jobs SET status='failed', error='与 VPS 工作台的连接中断，结果未知，请重新部署' WHERE status='running' AND updated<?", [now() - 180]);
+}
+
+function claim_job(): ?array
+{
+    // 空闲时只读，不产生写入
+    if (!row("SELECT 1 FROM jobs WHERE status='queued'")) {
+        return null;
+    }
+    return tx(function () {
+        expire_jobs();
+        $j = row("SELECT j.id,j.kind,j.params,n.uuid,n.domain FROM jobs j JOIN nodes n ON n.id=j.node WHERE j.status='queued' ORDER BY j.created LIMIT 1");
+        if (!$j) {
+            return null;
+        }
+        q("UPDATE jobs SET status='running', updated=? WHERE id=?", [now(), $j['id']]);
+        $j['billing_day'] = json_decode($j['params'], true)['billing_day'];
+        unset($j['params']);
+        return $j;
+    });
+}
+
+function job_progress(array $d): void
+{
+    $st = $d['status'] ?? '';
+    $log = $d['log'] ?? '';
+    $err = $d['error'] ?? '';
+    if (!in_array($st, ['running', 'success', 'failed'], true) || !is_string($log) || !is_string($err)) {
+        throw new HttpError(400, '参数无效');
+    }
+    $n = q("UPDATE jobs SET status=?, log=?, error=?, updated=? WHERE id=? AND status='running'",
+        [$st, mb_scrub($log), mb_substr(mb_scrub($err), 0, 600), now(), str_in($d, 'id', 24)])->rowCount();
+    if ($n !== 1) {
+        throw new HttpError(404, '任务不存在或已结束');
+    }
 }
 
 // ---------- 管理接口 ----------
@@ -689,6 +768,20 @@ function admin_api(string $op): void
             $log();
             json_out($r);
             return;
+        case 'deploy':
+        case 'uninstall':
+            $day = $d['billing_day'] ?? 1;
+            if (!is_int($day) || $day < 1 || $day > 28) {
+                throw new HttpError(400, '流量重置日须为 1 至 28');
+            }
+            $job = create_job($id, $op, $day);
+            $log();
+            json_out(['job' => $job]);
+            return;
+        case 'job':
+            expire_jobs();
+            json_out(row('SELECT id,kind,status,log,error FROM jobs WHERE id=?', [$id]) ?? throw new HttpError(404, '任务不存在'));
+            return;
         case 'probe': // 启用前的浏览器直连测试
             row('SELECT 1 FROM nodes WHERE id=? AND domain IS NOT NULL', [$id]) ?? throw new HttpError(400, '尚未填写域名');
             json_out(['ticket' => make_ticket($id, 'probe', 60)[0]]);
@@ -765,8 +858,16 @@ function admin_api(string $op): void
 
 function admin_state(): array
 {
+    expire_jobs();
+    $jobs = [];
+    foreach (q('SELECT id,node,kind,status,error,params FROM jobs ORDER BY created')->fetchAll() as $j) {
+        // 最近一次成功的操作决定是否已部署
+        $jobs[$j['node']] = ['id' => $j['id'], 'kind' => $j['kind'], 'status' => $j['status'], 'error' => $j['error'],
+            'billing_day' => json_decode($j['params'], true)['billing_day'],
+            'deployed' => $j['status'] === 'success' ? $j['kind'] === 'deploy' : ($jobs[$j['node']]['deployed'] ?? false)];
+    }
     return [
-        'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id']))], all_nodes()),
+        'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id'])), 'job' => $jobs[$n['id']] ?? null], all_nodes()),
         'runs' => q('SELECT ts,who,ok,count,error FROM sync_runs ORDER BY id DESC LIMIT 10')->fetchAll(),
         'paused' => meta('sync_paused') === '1',
         'users' => q('SELECT id,username,email FROM users ORDER BY id')->fetchAll(),

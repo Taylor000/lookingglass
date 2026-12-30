@@ -106,5 +106,16 @@ $n = row('SELECT * FROM nodes WHERE id=?', [$a]);
 ok('缺失两次暂停待复核', $n['enabled'] === 0 && $n['review'] === 1);
 $sync(fn() => $snap([1 => '改名', 2 => 'x']));
 ok('恢复后不自动启用', val('SELECT enabled FROM nodes WHERE id=?', [$a]) === 0);
+// 部署任务
+q("UPDATE nodes SET selected=1, domain='a.test.com' WHERE id=?", [$a]); q('UPDATE nodes SET domain=NULL WHERE id=?', [$b]);
+ok('无域名不能部署', code(fn() => create_job($b, 'deploy', 1)) === 400);
+$j = create_job($a, 'deploy', 5);
+ok('同节点任务互斥', code(fn() => create_job($a, 'deploy', 1)) === 409);
+$cl = claim_job();
+ok('领取一次', $cl['id'] === $j && $cl['billing_day'] === 5 && $cl['domain'] === 'a.test.com' && claim_job() === null);
+job_progress(['id' => $j, 'status' => 'success', 'log' => 'ok']);
+ok('结束后不可再写', code(fn() => job_progress(['id' => $j, 'status' => 'running'])) === 404);
+$j = create_job($a, 'uninstall', 1); $GLOBALS['LG_NOW'] += 61;
+ok('工作台不响应则失败', claim_job() === null && val('SELECT status FROM jobs WHERE id=?', [$j]) === 'failed');
 echo "\n通过 {$pass}，失败 {$fail}\n";
 exit($fail ? 1 : 0);

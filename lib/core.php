@@ -134,7 +134,18 @@ function db(): PDO
         PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READWRITE,
     ]);
     $pdo->exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON');
+    migrate($pdo);
     return $pdo;
+}
+
+/** 库结构升级，每步只执行一次。 */
+function migrate(PDO $pdo): void
+{
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 1) {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, node TEXT NOT NULL, kind TEXT NOT NULL, params TEXT NOT NULL,
+            status TEXT NOT NULL, log TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+            PRAGMA user_version=1");
+    }
 }
 
 function q(string $sql, array $args = []): PDOStatement
@@ -205,6 +216,7 @@ function purge(): void
     q('DELETE FROM leases WHERE expires<?', [$t - 600]);
     q('DELETE FROM sessions WHERE created<?', [$t - 43200]);
     q('DELETE FROM login_attempts WHERE last<?', [$t - 86400]);
+    q('DELETE FROM jobs WHERE updated<? AND id NOT IN (SELECT id FROM (SELECT id, MAX(created) FROM jobs GROUP BY node))', [$t - 30 * 86400]);
     q('DELETE FROM sync_runs WHERE ts<?', [$t - 30 * 86400]);
 }
 
@@ -362,13 +374,13 @@ function json_out(array $data, int $status = 200): void
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 }
 
-function body_json(): array
+function body_json(int $max = 4096): array
 {
-    if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 4096) {
+    if ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $max) {
         throw new HttpError(413, '请求过大');
     }
-    $raw = (string)file_get_contents('php://input', false, null, 0, 4097);
-    if (strlen($raw) > 4096) {
+    $raw = (string)file_get_contents('php://input', false, null, 0, $max + 1);
+    if (strlen($raw) > $max) {
         throw new HttpError(413, '请求过大');
     }
     if ($raw === '') {

@@ -13,6 +13,7 @@ usage() {
              主站另需 --komari https://地址  --admin 账号  --email 邮箱
              源码 --archive <tar.gz> 或 --source <git 地址> --version <提交或标签>
   update     --archive <tar.gz> | --version <提交或标签>   [--key-file <文件>]
+             节点可选 --domain <新域名>  --billing-day 1-28
   status     查看状态
   disable    节点关闭测速（保留诊断）；主站停止服务
   uninstall  停止并删除容器，保留 state、secrets 和配置
@@ -26,7 +27,7 @@ die() { echo "错误: $*" >&2; exit 1; }
 say() { echo "[lgctl] $*"; }
 
 CMD="${1:-}"; [ $# -gt 0 ] && shift
-DIR= ROLE= DOMAIN= PORT=15600 ORIGIN= NODE_ID= KEY_FILE= SPEED=off BILLING=1 NAME= TLS=none
+DIR= ROLE= DOMAIN= PORT=15600 ORIGIN= NODE_ID= KEY_FILE= SPEED=off BILLING= NAME= TLS=none
 KOMARI= ADMIN= EMAIL= ARCHIVE= SOURCE= VERSION= OUT= YES=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -220,6 +221,7 @@ do_install() {
   [[ "$ORIGIN" =~ ^https://[a-z0-9.-]+$ ]] || die "--origin 无效"
   [[ "$PORT" =~ ^[0-9]+$ ]] || die "端口无效"
   case "$TLS" in caddy|none) ;; *) die "--tls 须为 caddy 或 none";; esac
+  BILLING=${BILLING:-1}
   if [ "$ROLE" = node ]; then
     [[ "$NODE_ID" =~ ^[a-z0-9][a-z0-9-]{1,31}$ ]] || die "--node-id 无效"
     [ -n "$KEY_FILE" ] || die "节点需要 --key-file"
@@ -266,10 +268,12 @@ do_backup() {
   mkdir "$b"
   local f; for f in Caddyfile caddy upstream.commit .version; do [ -e "$f" ] && extra+=("$f"); done
   if [ -d src/.git ]; then git -C src bundle create -q "$b/source.bundle" --all; else tar -czf "$b/source.tgz" src; fi
-  docker compose stop -t 5 gateway php >/dev/null 2>&1
-  trap 'docker compose start php gateway >/dev/null 2>&1' EXIT
+  # 已卸载的实例没有容器，备份后不必启动
+  local up; up=$(docker compose ps -q)
+  docker compose stop -t 5 gateway php >/dev/null 2>&1 || true
+  [ -z "$up" ] || trap 'docker compose start php gateway >/dev/null 2>&1' EXIT
   tar -czf "$b/runtime.tgz" compose.yaml .env config.php state secrets "${extra[@]}"
-  docker compose start php gateway >/dev/null 2>&1
+  [ -z "$up" ] || docker compose start php gateway >/dev/null 2>&1
   trap - EXIT
   (cd "$b" && sha256sum source.* runtime.tgz > SHA256SUMS)
   say "备份 $b（含密钥，请加密离机保存）"
@@ -277,6 +281,8 @@ do_backup() {
 
 do_update() {
   installed; check_env
+  [ -z "$DOMAIN" ] || [[ "$DOMAIN" =~ ^[a-z0-9.-]+$ ]] || die "域名无效"
+  [ -z "$BILLING" ] || [[ "$BILLING" =~ ^([1-9]|1[0-9]|2[0-8])$ ]] || die "--billing-day 须为 1-28"
   local old new; old=$(sed -n 's/^LG_TAG=//p' .env)
   say "更新 $DIR（角色 $ROLE，当前 $old）"
   confirm
@@ -294,8 +300,10 @@ do_update() {
   [ -f secrets/node.key ] && cp -p secrets/node.key secrets/node.key.old
   rm -rf src.old; mv src src.old; mv src.new src; swapped=1
   install_key
+  [ -z "$BILLING" ] || sed -i "s/'billing_day' => [0-9]*/'billing_day' => $BILLING/" config.php
+  [ -z "$DOMAIN" ] || [ ! -f Caddyfile ] || sed -i -E "s/^[a-z0-9.-]+ \{\$/$DOMAIN {/" Caddyfile
   echo "LG_TAG=$new" > .env
-  if docker compose build -q php && set_perms "$new" && docker compose up -d --force-recreate php gateway && wait_healthy; then
+  if docker compose build -q php && set_perms "$new" && docker compose up -d --quiet-pull --force-recreate && wait_healthy; then
     rm -rf src.old secrets/node.key.old; echo "$new" > .version
     say "已更新到 $new（旧镜像 local/lg-lite:$old 保留）"
     return

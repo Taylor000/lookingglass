@@ -9,7 +9,7 @@
 
   <section class="card shadow-sm mb-4"><div class="card-body">
     <h2 class="fs-5">节点</h2>
-    <p class="text-muted small">启用前须依次完成：填写域名、部署节点、身份校验、浏览器测试。</p>
+    <p class="text-muted small">填好域名后点“部署并启用”，会自动安装 Docker 和节点、签发证书、校验并上架。没有 Docker 的机器通常需要几分钟。</p>
     <div id="nodes"></div>
   </div></section>
 

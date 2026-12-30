@@ -51,54 +51,139 @@ async function browserTest(n) {
   return `浏览器直连正常，${ms.toFixed(0)} ms`
 }
 
+// 身份校验 -> 浏览器直连 -> 启用
+async function verifyAndEnable(n) {
+  const h = await post('health', { id: n.id })
+  if (!h.ok) throw new ApiError(0, `节点校验未通过：${h.msg}`, 0)
+  await browserTest(n)
+  await post('enable', { id: n.id, on: true })
+}
+
+const logs = new Map() // 节点 ID -> 正在显示的日志
+const watching = new Map() // 任务 ID -> Promise
+
+// 跟踪任务直到结束，日志实时写入卡片
+function watch(n, job) {
+  if (watching.has(job)) return watching.get(job)
+  const p = (async () => {
+    for (let miss = 0; ;) {
+      let j
+      try {
+        j = await post('job', { id: job })
+        miss = 0
+      } catch (e) {
+        if (!(e instanceof ApiError && e.status < 500) && ++miss < 10) { await sleep(3000); continue }
+        throw e
+      }
+      logs.set(n.id, (j.status === 'queued' ? '等待 VPS 工作台接收任务…\n' : '') + j.log)
+      drawLog(n.id)
+      if (j.status === 'success') return
+      if (j.status === 'failed') throw new ApiError(0, j.error || '执行失败，详见日志', 0)
+      await sleep(2500)
+    }
+  })().finally(() => watching.delete(job))
+  watching.set(job, p)
+  return p
+}
+
+function drawLog(id) {
+  const box = document.getElementById('log-' + id)
+  if (!box) return
+  const text = logs.get(id)
+  box.textContent = text || ''
+  box.classList.toggle('d-none', !text)
+  box.scrollTop = box.scrollHeight
+}
+
+async function runJob(n, op, data = {}) {
+  const { job } = await post(op, { id: n.id, ...data })
+  await refresh()
+  await watch(n, job)
+}
+
+async function finishDeploy(n) {
+  logs.set(n.id, (logs.get(n.id) || '') + '\n正在从浏览器测试直连并启用…')
+  drawLog(n.id)
+  await verifyAndEnable(n)
+  logs.delete(n.id)
+  return `「${n.alias || n.name}」已部署并启用，前台可以测速了`
+}
+
 function nodeCard(n) {
+  const [domain, d] = input('节点域名（A 记录直连服务器，不开 CDN）', n.domain || '', 'col-md-4')
   const [alias, a] = input('展示别名', n.alias, 'col-md-3')
-  const [line, l] = input('线路', n.line, 'col-md-3')
-  const [domain, d] = input('节点域名', n.domain || '', 'col-md-4')
-  const [sort, s] = input('排序', String(n.sort), 'col-md-2')
-  sort.type = 'number'
+  const [line, l] = input('线路', n.line, 'col-md-2')
+  const [day, y] = input('流量重置日', String(n.job?.billing_day || 1), 'col-6 col-md-2')
+  const [sort, s] = input('排序', String(n.sort), 'col-6 col-md-1')
+  day.type = sort.type = 'number'
+  day.min = 1
+  day.max = 28
   alias.placeholder = n.name
-  const badge = n.review ? ['待复核', 'warning'] : n.enabled ? ['已启用', 'success'] : ['待部署', 'secondary']
+  const busy = n.job && ['queued', 'running'].includes(n.job.status)
+  const deployed = n.job?.deployed || n.health_ok
+  const badge = busy ? [n.job.kind === 'deploy' ? '部署中' : '卸载中', 'info'] : n.review ? ['待复核', 'warning'] : n.enabled ? ['已启用', 'success'] : deployed ? ['已部署，未启用', 'primary'] : ['未部署', 'secondary']
+  const save = () => post('node', { id: n.id, alias: alias.value, line: line.value, domain: domain.value.trim(), sort: Number(sort.value) || 0 })
+  const deploy = async () => {
+    if (!domain.value.trim()) throw new ApiError(0, '请先填写节点域名', 0)
+    if (!confirm(`将在「${n.name}」上${deployed ? '更新' : '安装'}测速节点${deployed ? '，期间短暂下架' : '。如果没有 Docker 会自动安装'}。\n域名：${domain.value.trim()}\n继续？`)) return null
+    await save()
+    n.domain = domain.value.trim().toLowerCase()
+    n.alias = alias.value
+    await runJob(n, 'deploy', { billing_day: Number(day.value) || 1 })
+    return finishDeploy(n)
+  }
   const keyBox = el('div', { class: 'small mt-2' })
-  return el('div', { class: 'border rounded p-3 mb-3' },
-    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center mb-2' },
-      el('strong', {}, `${n.region} ${n.name}`), el('span', { class: `badge text-bg-${badge[1]}` }, badge[0]), el('code', {}, n.id),
-      el('span', { class: 'small text-muted' }, n.health_at ? `身份校验：${n.health_msg}（${fmtTime(n.health_at)}）` : n.health_msg || '未校验'),
-      el('span', { class: 'small text-muted' }, `资料更新于 ${n.fetched ? fmtTime(n.fetched) : '-'}`)),
-    el('div', { class: 'row g-2 mb-2' }, a, l, d, s),
-    el('div', { class: 'd-flex flex-wrap gap-2' },
-      btn('保存', () => post('node', { id: n.id, alias: alias.value, line: line.value, domain: domain.value.trim(), sort: Number(sort.value) || 0 }).then(() => '已保存'), 'btn-primary'),
-      btn('身份校验', () => post('health', { id: n.id }).then((r) => { if (!r.ok) throw new ApiError(0, r.msg, 0); return '身份校验通过' })),
-      btn('浏览器测试', () => browserTest(n)),
-      n.enabled ? btn('停用', () => post('enable', { id: n.id, on: false }).then(() => '已停用'), 'btn-outline-danger')
-        : btn('启用', () => post('enable', { id: n.id, on: true }).then(() => '已启用'), 'btn-success'),
-      el('button', {
-        class: 'btn btn-sm btn-outline-secondary',
-        onclick: async (e) => {
-          if (n.paired && !confirm('换发密钥会立即停用该节点，直到节点换上新密钥。继续？')) return
-          e.target.disabled = true
-          try {
-            const r = await post('pair', { id: n.id })
-            keyBox.replaceChildren('密钥只显示一次，写入节点的 secrets/node.key：', el('br'), el('code', { class: 'key' }, r.key))
-          } catch (err) { say(err.message, false) }
-          e.target.disabled = false
-        }
-      }, n.paired ? '换发密钥' : '手动配对'),
+  const more = el('details', { class: 'mt-2 small' }, el('summary', { class: 'text-muted' }, '更多操作'),
+    el('div', { class: 'd-flex flex-wrap gap-2 mt-2' },
+      btn('只做身份校验', () => post('health', { id: n.id }).then((r) => { if (!r.ok) throw new ApiError(0, r.msg, 0); return '身份校验通过' })),
+      deployed ? btn('卸载节点程序', async () => {
+        if (!confirm(`从「${n.name}」卸载测速节点？会保留额度记录和配置。`)) return null
+        await runJob(n, 'uninstall')
+        logs.delete(n.id)
+        return '已卸载'
+      }) : null,
+      btn(n.paired ? '换发密钥（手动部署用）' : '生成密钥（手动部署用）', async () => {
+        if (n.paired && !confirm('换发密钥会立即停用该节点，直到节点换上新密钥。继续？')) return null
+        const r = await post('pair', { id: n.id })
+        prompt('密钥只显示一次，写入节点的 secrets/node.key', r.key)
+        return null
+      }),
       btn('重新绑定', async () => {
         const u = prompt('输入该机器重装后的 Komari UUID', n.uuid)
         if (!u || u === n.uuid) return null
         await post('rebind', { id: n.id, uuid: u.trim() })
         return '已重新绑定'
-      }),
-      btn('移除', async () => {
-        if (!confirm(`从列表移除「${n.name}」？会立即下架，以后可在“服务器同步”里重新勾选。\n已安装的节点程序不会自动卸载，需在 VPS 工作台执行“卸载测速节点”。`)) return null
-        await post('select', { remove: [n.uuid] })
-        picked.delete(n.uuid)
-        saved.delete(n.uuid)
-        drawCand()
-        return '已移除'
-      }, 'btn-outline-danger')),
-    keyBox)
+      })))
+  const actions = busy ? [el('span', { class: 'text-muted small' }, '任务执行中，可以离开本页，稍后回来查看')] : [
+    n.enabled ? null : deployed ? btn('检测并启用', () => verifyAndEnable(n).then(() => '已启用'), 'btn-success') : btn('部署并启用', deploy, 'btn-success'),
+    btn('保存', () => save().then(() => '已保存'), 'btn-primary'),
+    deployed ? btn('更新节点程序', deploy) : null,
+    n.enabled ? btn('停用', () => post('enable', { id: n.id, on: false }).then(() => '已停用'), 'btn-outline-danger') : null,
+    btn('移除', async () => {
+      if (!confirm(`从列表移除「${n.name}」？会立即下架${deployed ? '，并从服务器卸载节点程序' : ''}。以后可在“服务器同步”里重新勾选。`)) return null
+      if (deployed) {
+        try {
+          await runJob(n, 'uninstall')
+        } catch (e) {
+          if (!confirm(`卸载没有成功：${e.message}\n仍要从列表移除吗？`)) return null
+        }
+      }
+      await post('select', { remove: [n.uuid] })
+      logs.delete(n.id)
+      picked.delete(n.uuid)
+      saved.delete(n.uuid)
+      drawCand()
+      return '已移除'
+    }, 'btn-outline-danger')
+  ]
+  const fail = !busy && n.job?.status === 'failed' ? el('div', { class: 'text-danger small mt-2' }, `上次${n.job.kind === 'deploy' ? '部署' : '卸载'}失败：${n.job.error}`) : null
+  return el('div', { class: 'border rounded p-3 mb-3' },
+    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center mb-2' },
+      el('strong', {}, `${n.region} ${n.name}`), el('span', { class: `badge text-bg-${badge[1]}` }, badge[0]),
+      n.health_at && deployed ? el('span', { class: 'small text-muted' }, `${n.health_msg}（${fmtTime(n.health_at)}）`) : null),
+    el('div', { class: 'row g-2 mb-2' }, d, a, l, y, s),
+    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center' }, ...actions.filter(Boolean)),
+    fail, el('pre', { class: 'log border rounded p-2 mt-2 mb-0 d-none', id: 'log-' + n.id }), busy ? null : more)
 }
 
 function drawCand() {
@@ -122,6 +207,17 @@ async function refresh() {
   $('#komari').textContent = S.komari
   $('#pause').textContent = S.paused ? '恢复同步' : '暂停同步'
   $('#nodes').replaceChildren(...(nodes.length ? nodes.map(nodeCard) : [el('p', { class: 'text-muted mb-0' }, '还没有节点，请先在下方预览并勾选机器。')]))
+  for (const n of nodes) {
+    drawLog(n.id)
+    // 刷新页面后接着跟踪未完成的任务，部署成功后继续启用
+    if (n.job && ['queued', 'running'].includes(n.job.status) && !watching.has(n.job.id)) {
+      const { id, kind } = n.job
+      setTimeout(() => {
+        if (watching.has(id)) return
+        watch(n, id).then(() => kind === 'deploy' ? finishDeploy(n) : '已卸载').then((t) => say(t), (e) => say(e.message, false)).finally(refresh)
+      }, 3000)
+    }
+  }
   $('#runs').replaceChildren(...(S.runs.length ? S.runs.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', { class: 'wrap' }, r.ok ? `成功，${r.count} 台` : `失败：${r.error}`)))
     : [el('tr', {}, el('td', { class: 'text-muted' }, '暂无记录'))]))
   $('#audit').replaceChildren(...S.audit.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', {}, r.action), el('td', {}, r.status), el('td', { class: 'wrap' }, r.detail))))
