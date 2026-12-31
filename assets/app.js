@@ -26,15 +26,34 @@ async function ping(n, ticket, signal) {
   return performance.now() - t
 }
 
-async function probe(n, ticket) {
-  const signal = AbortSignal.timeout(3000)
+// 每次请求单独计时：高延迟线路握手加预检就要数个往返，偶发丢包重传不应判为无法连接
+const PROBE_TIMEOUT = 5000
+async function retryOnce(fn) {
   try {
-    const r = await nodeFetch(n, '/api/info', { headers: { 'X-LG-Ticket': ticket }, signal })
-    if (!r.ok) throw await toError(r)
-    n.info = await r.json()
-    await ping(n, ticket, signal)
+    return await fn()
+  } catch (e) {
+    if (e instanceof ApiError) throw e
+    return fn()
+  }
+}
+
+async function probe(n, ticket) {
+  const limit = () => AbortSignal.timeout(PROBE_TIMEOUT)
+  try {
+    n.info = await retryOnce(async () => {
+      const r = await nodeFetch(n, '/api/info', { headers: { 'X-LG-Ticket': ticket }, signal: limit() })
+      if (!r.ok) throw await toError(r)
+      return r.json()
+    })
+    await retryOnce(() => ping(n, ticket, limit())) // 预热，不计入结果
     const s = []
-    for (let i = 0; i < 3; i++) s.push(await ping(n, ticket, signal))
+    for (let i = 0; i < 3; i++) {
+      try {
+        s.push(await ping(n, ticket, limit()))
+      } catch (e) {
+        if (e instanceof ApiError || (i === 2 && !s.length)) throw e
+      }
+    }
     n.ms = median(s)
     n.status = '正常'
   } catch (e) {
