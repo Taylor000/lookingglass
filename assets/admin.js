@@ -3,12 +3,16 @@ let S = null
 let cand = []
 let picked = new Set()
 let saved = new Set()
+const open = new Set() // 展开编辑的节点
+const drafts = new Map() // 节点 ID -> 尚未保存的输入
 
+let sayTimer
 function say(text, ok = true) {
   const m = $('#msg')
-  m.className = `alert ${ok ? 'alert-success' : 'alert-danger'}`
+  clearTimeout(sayTimer)
+  m.className = `alert toast-msg ${ok ? 'alert-success' : 'alert-danger'}`
   m.textContent = text
-  m.scrollIntoView({ block: 'nearest' })
+  sayTimer = setTimeout(() => m.classList.add('d-none'), ok ? 4000 : 12000)
 }
 
 // 执行一次管理操作并刷新状态
@@ -110,11 +114,17 @@ async function finishDeploy(n) {
 }
 
 function nodeCard(n) {
-  const [domain, d] = input('节点域名（A 记录直连服务器，不开 CDN）', n.domain || '', 'col-md-4')
-  const [alias, a] = input('展示别名', n.alias, 'col-md-3')
-  const [line, l] = input('线路', n.line, 'col-md-2')
-  const [day, y] = input('流量重置日', String(n.job?.billing_day || 1), 'col-6 col-md-2')
-  const [sort, s] = input('排序', String(n.sort), 'col-6 col-md-1')
+  const draft = drafts.get(n.id) || {}
+  const field = (k, label, value, width) => {
+    const r = input(label, draft[k] ?? value, width)
+    r[0].addEventListener('input', () => { draft[k] = r[0].value; drafts.set(n.id, draft) })
+    return r
+  }
+  const [domain, d] = field('domain', '节点域名（A 记录直连服务器，不开 CDN）', n.domain || '', 'col-md-6')
+  const [alias, a] = field('alias', '展示别名', n.alias, 'col-md-6')
+  const [line, l] = field('line', '线路', n.line, 'col-md-6')
+  const [day, y] = field('day', '流量重置日', String(n.job?.billing_day || 1), 'col-6 col-md-3')
+  const [sort, s] = field('sort', '排序', String(n.sort), 'col-6 col-md-3')
   day.type = sort.type = 'number'
   day.min = 1
   day.max = 28
@@ -122,8 +132,9 @@ function nodeCard(n) {
   const busy = n.job && ['queued', 'running'].includes(n.job.status)
   const deployed = n.job?.deployed || n.health_ok
   const badge = busy ? [n.job.kind === 'deploy' ? '部署中' : '卸载中', 'info'] : n.review ? ['待复核', 'warning'] : n.enabled ? ['已启用', 'success'] : deployed ? ['已部署，未启用', 'primary'] : ['未部署', 'secondary']
-  const save = () => post('node', { id: n.id, alias: alias.value, line: line.value, domain: domain.value.trim(), sort: Number(sort.value) || 0 })
+  const save = () => post('node', { id: n.id, alias: alias.value, line: line.value, domain: domain.value.trim(), sort: Number(sort.value) || 0 }).then(() => drafts.delete(n.id))
   const deploy = async () => {
+    if (!domain.value.trim()) setOpen(true)
     if (!domain.value.trim()) throw new ApiError(0, '请先填写节点域名', 0)
     if (!confirm(`将在「${n.name}」上${deployed ? '更新' : '安装'}测速节点${deployed ? '，期间短暂下架' : '。如果没有 Docker 会自动安装'}。\n域名：${domain.value.trim()}\n继续？`)) return null
     await save()
@@ -132,8 +143,14 @@ function nodeCard(n) {
     await runJob(n, 'deploy', { billing_day: Number(day.value) || 1 })
     return finishDeploy(n)
   }
-  const keyBox = el('div', { class: 'small mt-2' })
-  const more = el('details', { class: 'mt-2 small' }, el('summary', { class: 'text-muted' }, '更多操作'),
+  const setOpen = (on) => {
+    on ? open.add(n.id) : open.delete(n.id)
+    edit.classList.toggle('d-none', !on)
+    toggle.textContent = on ? '收起' : '设置'
+    toggle.setAttribute('aria-expanded', on)
+  }
+  const toggle = el('button', { class: 'btn btn-sm btn-outline-secondary', onclick: () => setOpen(!open.has(n.id)) }, '设置')
+  const more = el('details', { class: 'mt-3 small' }, el('summary', { class: 'text-muted' }, '更多操作'),
     el('div', { class: 'd-flex flex-wrap gap-2 mt-2' },
       btn('只做身份校验', () => post('health', { id: n.id }).then((r) => { if (!r.ok) throw new ApiError(0, r.msg, 0); return '身份校验通过' })),
       deployed ? btn('卸载节点程序', async () => {
@@ -154,11 +171,12 @@ function nodeCard(n) {
         await post('rebind', { id: n.id, uuid: u.trim() })
         return '已重新绑定'
       })))
-  const actions = busy ? [el('span', { class: 'text-muted small' }, '任务执行中，可以离开本页，稍后回来查看')] : [
-    n.enabled ? null : deployed ? btn('检测并启用', () => verifyAndEnable(n).then(() => '已启用'), 'btn-success') : btn('部署并启用', deploy, 'btn-success'),
+  const main = busy ? el('span', { class: 'text-muted small' }, '任务执行中，可以离开本页')
+    : n.enabled ? btn('停用', () => post('enable', { id: n.id, on: false }).then(() => '已停用'))
+      : deployed ? btn('检测并启用', () => verifyAndEnable(n).then(() => '已启用'), 'btn-success') : btn('部署并启用', deploy, 'btn-success')
+  const actions = [
     btn('保存', () => save().then(() => '已保存'), 'btn-primary'),
     deployed ? btn('更新节点程序', deploy) : null,
-    n.enabled ? btn('停用', () => post('enable', { id: n.id, on: false }).then(() => '已停用'), 'btn-outline-danger') : null,
     btn('移除', async () => {
       if (!confirm(`从列表移除「${n.name}」？会立即下架${deployed ? '，并从服务器卸载节点程序' : ''}。以后可在“服务器同步”里重新勾选。`)) return null
       if (deployed) {
@@ -177,13 +195,18 @@ function nodeCard(n) {
     }, 'btn-outline-danger')
   ]
   const fail = !busy && n.job?.status === 'failed' ? el('div', { class: 'text-danger small mt-2' }, `上次${n.job.kind === 'deploy' ? '部署' : '卸载'}失败：${n.job.error}`) : null
-  return el('div', { class: 'border rounded p-3 mb-3' },
-    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center mb-2' },
-      el('strong', {}, `${n.region} ${n.name}`), el('span', { class: `badge text-bg-${badge[1]}` }, badge[0]),
-      n.health_at && deployed ? el('span', { class: 'small text-muted' }, `${n.health_msg}（${fmtTime(n.health_at)}）`) : null),
-    el('div', { class: 'row g-2 mb-2' }, d, a, l, y, s),
-    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center' }, ...actions.filter(Boolean)),
-    fail, el('pre', { class: 'log border rounded p-2 mt-2 mb-0 d-none', id: 'log-' + n.id }), busy ? null : more)
+  const edit = el('div', { class: 'node-edit d-none' }, el('div', { class: 'row g-3 mb-3' }, d, a, l, y, s),
+    el('div', { class: 'd-flex flex-wrap gap-2 align-items-center' }, ...actions.filter(Boolean)), more)
+  const sub = [n.domain || '未填写域名', n.line, n.health_at && deployed ? `${n.health_msg}，检测于 ${fmtTime(n.health_at)}` : ''].filter(Boolean).join(' · ')
+  if (!busy) setOpen(open.has(n.id))
+  return el('div', { class: 'node' },
+    el('div', { class: 'node-top' },
+      el('div', {},
+        el('div', { class: 'd-flex flex-wrap gap-2 align-items-center' }, el('strong', {}, `${n.region} ${n.alias || n.name}`), el('span', { class: `badge text-bg-${badge[1]}` }, badge[0])),
+        n.alias && n.alias !== n.name ? el('div', { class: 'small text-muted' }, n.name) : null,
+        el('div', { class: 'small text-muted text-break' }, sub)),
+      el('div', { class: 'd-flex gap-2 align-items-center' }, main, busy ? null : toggle)),
+    fail, el('pre', { class: 'log border rounded p-2 mt-2 mb-0 d-none', id: 'log-' + n.id }), busy ? null : edit)
 }
 
 function drawCand() {
@@ -206,7 +229,7 @@ async function refresh() {
   const nodes = S.nodes.filter((n) => n.selected)
   $('#komari').textContent = S.komari
   $('#pause').textContent = S.paused ? '恢复同步' : '暂停同步'
-  $('#nodes').replaceChildren(...(nodes.length ? nodes.map(nodeCard) : [el('p', { class: 'text-muted mb-0' }, '还没有节点，请先在下方预览并勾选机器。')]))
+  $('#node-list').replaceChildren(...(nodes.length ? nodes.map(nodeCard) : [el('p', { class: 'text-muted m-0 p-4' }, '还没有节点，请先点“添加机器”，从 Komari 里勾选。')]))
   for (const n of nodes) {
     drawLog(n.id)
     // 刷新页面后接着跟踪未完成的任务，部署成功后继续启用
@@ -218,9 +241,9 @@ async function refresh() {
       }, 3000)
     }
   }
-  $('#runs').replaceChildren(...(S.runs.length ? S.runs.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', { class: 'wrap' }, r.ok ? `成功，${r.count} 台` : `失败：${r.error}`)))
-    : [el('tr', {}, el('td', { class: 'text-muted' }, '暂无记录'))]))
-  $('#audit').replaceChildren(...S.audit.map((r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who), el('td', {}, r.action), el('td', {}, r.status), el('td', { class: 'wrap' }, r.detail))))
+  const cur = $('#rec-node').value
+  $('#rec-node').replaceChildren(el('option', { value: '' }, '全部节点'), ...S.nodes.map((n) => el('option', { value: n.id }, n.alias || n.name)))
+  $('#rec-node').value = cur
   $('#users').replaceChildren(...S.users.map((u) => {
     const [name, a] = input('账号', u.username, 'col-md-3')
     const [mail, m] = input('邮箱', u.email, 'col-md-4')
@@ -257,11 +280,94 @@ $('#save-select').addEventListener('click', (e) => act(e.target, async () => {
   saved = new Set(picked)
   return '勾选已保存，新节点为待部署状态'
 }))
-$('#sync').addEventListener('click', (e) => act(e.target, async () => {
+$('#sync-now').addEventListener('click', (e) => act(e.target, async () => {
   const r = await post('sync')
   if (!r.ok) throw new ApiError(0, r.error, 0)
+  busyLoad(null, 'sync')
   return `已同步 ${r.count} 台`
 }))
 $('#pause').addEventListener('click', (e) => act(e.target, () => post('sync-pause', { paused: !S.paused }).then(() => S.paused ? '已恢复' : '已暂停')))
 $('#logout').addEventListener('click', () => api('/kidding/logout', {}).finally(() => location.replace('/kidding')))
-refresh().catch((e) => say(e.message, false))
+
+// ---------- 记录 ----------
+const ACTIONS = {
+  'login:admin': '登录后台', 'cli:reset': '命令行重置密码', ops: '工作台接口', 'ops:pair': '工作台配对节点',
+  'admin:preview': '读取机器列表', 'admin:select': '调整勾选', 'admin:sync': '手动同步', 'admin:sync-pause': '同步开关',
+  'admin:node': '保存节点设置', 'admin:pair': '换发密钥', 'admin:health': '身份校验', 'admin:browser-ok': '浏览器直连测试',
+  'admin:deploy': '部署节点', 'admin:uninstall': '卸载节点', 'admin:enable': '启用或停用', 'admin:rebind': '重新绑定', 'admin:account': '修改账号'
+}
+const RESULT = { ok: ['完成', 'success'], stopped: ['用户停止', 'secondary'], failed: ['失败', 'danger'], started: ['进行中', 'info'], lost: ['未完成', 'warning'] }
+const rate = (b, ms) => b && ms ? (b * 8 / ms / 1000).toFixed(1) : '-'
+
+// 日志里的节点 ID 换成名称
+const nodeNames = (text) => S ? S.nodes.reduce((t, n) => t.replace(n.id, n.alias || n.name), text) : text
+
+function device(ua) {
+  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : ''
+  const br = /MicroMessenger/.test(ua) ? '微信' : /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : ''
+  return [os, br].filter(Boolean).join(' / ') || '未知'
+}
+
+const LISTS = {
+  speed: { body: '#rec-list', more: '#rec-more', cols: 8, row: (r) => {
+    const [text, color] = RESULT[r.status] || [r.status, 'secondary']
+    return el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', { class: 'ellipsis', title: r.name }, r.name), el('td', {}, r.ip),
+      el('td', { class: 'num' }, r.ping === null ? '-' : `${Math.round(r.ping)} ms`),
+      el('td', { class: 'num' }, rate(r.down_bytes, r.down_ms)), el('td', { class: 'num' }, rate(r.up_bytes, r.up_ms)),
+      el('td', {}, el('span', { class: `badge text-bg-${color}` }, text), r.error ? el('div', { class: 'small text-muted ellipsis', title: r.error }, r.error) : null),
+      el('td', { title: r.ua }, device(r.ua)))
+  } },
+  audit: { body: '#audit-list', more: '#audit-more', cols: 5, row: (r) => el('tr', {}, el('td', {}, fmtTime(r.ts)),
+    el('td', { class: 'ellipsis', title: r.who }, /^[0-9a-f]{24}$/.test(r.who) ? `访客 ${r.who.slice(0, 8)}` : r.who),
+    el('td', {}, ACTIONS[r.action] || r.action),
+    el('td', {}, el('span', { class: `badge text-bg-${r.status === 'ok' ? 'success' : 'danger'}` }, r.status === 'ok' ? '成功' : '失败')),
+    el('td', { class: 'wrap' }, nodeNames(r.detail) || '-')) },
+  sync: { body: '#runs', more: '#runs-more', cols: 3, row: (r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who === 'cron' ? '自动' : r.who),
+    el('td', { class: 'wrap' }, r.ok ? `成功，${r.count} 台` : `失败：${r.error}`)) }
+}
+const seq = {}
+
+async function loadList(kind, before = 0) {
+  const l = LISTS[kind]
+  const my = seq[kind] = (seq[kind] || 0) + 1
+  const node = kind === 'speed' ? $('#rec-node').value : ''
+  const r = await api('/kidding/api/records?' + new URLSearchParams({ kind, node, before }))
+  if (my !== seq[kind]) return // 已有更新的请求
+  const rows = r.rows.map(l.row)
+  if (before) $(l.body).append(...rows)
+  else $(l.body).replaceChildren(...(rows.length ? rows : [el('tr', {}, el('td', { colSpan: l.cols, class: 'text-center text-muted py-5' }, '暂无记录'))]))
+  $(l.more).classList.toggle('d-none', !r.next)
+  $(l.more).replaceChildren(...(r.next ? [el('button', { class: 'btn btn-sm btn-outline-secondary', onclick: (e) => busyLoad(e.target, kind, r.next) }, '加载更多')] : []))
+  if (r.sum) $('#rec-sum').textContent = `今日 ${r.sum.today} 次，近 90 天 ${r.sum.total} 次（完成 ${r.sum.ok} 次），来自 ${r.sum.ips} 个 IP`
+}
+
+async function busyLoad(b, kind, before = 0) {
+  if (b) b.disabled = true
+  try {
+    await loadList(kind, before)
+  } catch (e) {
+    if (e.status === 401) return location.replace('/kidding')
+    say('读取记录失败：' + e.message, false)
+  } finally {
+    if (b) b.disabled = false
+  }
+}
+
+const PAGE_LIST = { records: 'speed', sync: 'sync', audit: 'audit' }
+function showPage() {
+  const pages = [...document.querySelectorAll('[data-page]')]
+  const want = location.hash.slice(1)
+  const id = pages.some((p) => p.dataset.page === want) ? want : 'nodes'
+  pages.forEach((p) => p.classList.toggle('d-none', p.dataset.page !== id))
+  document.querySelectorAll('.side a').forEach((a) => {
+    const on = a.hash === '#' + id
+    a.classList.toggle('active', on)
+    on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')
+  })
+  scrollTo(0, 0)
+  if (PAGE_LIST[id]) busyLoad(null, PAGE_LIST[id])
+}
+$('#rec-node').addEventListener('change', () => busyLoad(null, 'speed'))
+$('#rec-reload').addEventListener('click', (e) => busyLoad(e.target, 'speed'))
+addEventListener('hashchange', showPage)
+refresh().catch((e) => say(e.message, false)).finally(showPage)

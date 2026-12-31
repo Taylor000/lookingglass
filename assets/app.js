@@ -63,11 +63,13 @@ async function probe(n, ticket) {
   render()
 }
 
+const STATUS = { 正常: 'success', 拒绝: 'warning', 无法连接: 'danger' }
 function render() {
   const list = state.sorted ? [...state.nodes].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9)) : state.nodes
   $('#list').replaceChildren(...list.map((n) => el('tr', { class: n === state.cur ? 'table-active' : '', onclick: () => pick(n) },
-    el('td', {}, n.alias), el('td', {}, n.region), el('td', {}, n.line || '-'),
-    el('td', {}, n.ms == null ? '-' : `${n.ms.toFixed(0)} ms`), el('td', {}, n.status || '探测中'))))
+    el('td', { class: 'node-name' }, `${n.region} ${n.alias}`), el('td', { class: 'd-none d-sm-table-cell' }, n.line || '-'),
+    el('td', { class: 'num' }, n.ms == null ? '-' : `${n.ms.toFixed(0)} ms`),
+    el('td', { class: 'num' }, el('span', { class: `badge text-bg-${STATUS[n.status] || 'secondary'}` }, n.status || '探测中')))))
   if (state.cur) drawCur()
 }
 
@@ -187,19 +189,28 @@ function upload(n, token, size, secs, signal) {
   })
 }
 
+// 把结果交给主站留档，失败不影响用户
+function report(ticket, rec) {
+  let jti
+  try { jti = JSON.parse(atob(ticket.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).jti } catch { return }
+  api('/api/results', { jti, ...rec }).catch(() => {})
+}
+
 const speed = () => run('speed', $('#speed-msg'), async (n) => {
   const btn = $('#speed')
   const ac = abort = new AbortController()
   btn.textContent = '停止'
   $('#down').textContent = $('#up').textContent = '-'
   $('#down-info').textContent = $('#up-info').textContent = 'Mbps'
-  let token = null
+  let token = null, ticket = null
+  const rec = { status: 'failed' }
+  if (n.ms != null) rec.ping = Math.round(n.ms)
   const stop = async () => {
     const r = await nodeFetch(n, '/api/stop', { method: 'POST', headers: { 'X-Test-Token': token } })
     return r.ok ? r.json() : {}
   }
   try {
-    const ticket = await getTicket('speed', n.id)
+    ticket = await getTicket('speed', n.id)
     let r = await nodeFetch(n, '/api/session', { method: 'POST', headers: { 'X-LG-Ticket': ticket }, signal: ac.signal })
     if (!r.ok) throw await toError(r)
     const s = await r.json()
@@ -216,13 +227,23 @@ const speed = () => run('speed', $('#speed-msg'), async (n) => {
       if (ms - last > 200) { last = ms; result('#down', bytes, ms) }
     }
     result('#down', bytes, ms, true)
+    rec.down_bytes = bytes
+    rec.down_ms = Math.round(ms)
     const up = await upload(n, token, s.limits.up_bytes, s.limits.up_secs, ac.signal)
     if (ac.signal.aborted) throw new DOMException('', 'AbortError')
     // 慢速线路上服务端到时截断，连接可能被重置，从 stop 取实际结果
     const f = up || await stop().then((d) => ({ bytes: d.up_bytes, ms: d.up_ms }))
     if (!f.bytes) throw new ApiError(0, '上传未完成，没有有效结果', 0)
     result('#up', f.bytes, f.ms, true)
+    rec.up_bytes = f.bytes
+    rec.up_ms = Math.round(f.ms)
+    rec.status = 'ok'
+  } catch (e) {
+    if (e.name === 'AbortError') rec.status = 'stopped'
+    else rec.error = (e instanceof ApiError ? e.message : '连接节点失败').slice(0, 200)
+    throw e
   } finally {
+    if (ticket) report(ticket, rec)
     if (token) await stop().catch(() => {})
     btn.textContent = '开始测速'
     abort = null
@@ -232,7 +253,7 @@ const speed = () => run('speed', $('#speed-msg'), async (n) => {
 })
 
 $('#node').addEventListener('change', (e) => pick(state.nodes.find((n) => n.id === e.target.value)))
-$('#sort').addEventListener('click', () => { state.sorted = !state.sorted; render() })
+$('#sort').addEventListener('click', () => { state.sorted = !state.sorted; $('#sort').textContent = state.sorted ? '恢复默认排序' : '按延迟排序'; render() })
 $('#latency-btn').addEventListener('click', measure)
 $('#speed').addEventListener('click', () => state.running === 'speed' ? abort?.abort() : speed())
 addEventListener('pagehide', () => abort?.abort())

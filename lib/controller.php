@@ -30,6 +30,12 @@ function controller_route(string $path): void
             check_origin(pre_csrf());
             json_out(['tickets' => issue_tickets(body_json(), client_ip())]);
             return;
+        case '/api/results':
+            method('POST');
+            check_origin(pre_csrf());
+            save_result(body_json());
+            json_out(['ok' => true]);
+            return;
         case '/api/ops/pair':
         case '/api/ops/health':
         case '/api/ops/jobs':
@@ -275,7 +281,7 @@ function issue_tickets(array $d, string $ip): array
         }
     }
     $src = source_key($ip);
-    return tx(function () use ($act, $ids, $src) {
+    return tx(function () use ($act, $ids, $src, $ip) {
         $ids = array_values(array_unique($ids));
         foreach ($ids as $id) {
             if (!row('SELECT 1 FROM nodes WHERE id=? AND enabled=1 AND selected=1 AND domain IS NOT NULL', [$id])) {
@@ -297,6 +303,10 @@ function issue_tickets(array $d, string $ip): array
         foreach ($ids as $id) {
             [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30);
             q('INSERT INTO tickets(jti,action,node,src,ts,exp) VALUES(?,?,?,?,?,?)', [$c['jti'], $act, $id, $src, $t, $c['exp']]);
+            if ($act === 'speed') {
+                $ua = mb_substr(mb_scrub((string)($_SERVER['HTTP_USER_AGENT'] ?? '')), 0, 300);
+                q("INSERT INTO results(jti,ts,node,ip,ua,status) VALUES(?,?,?,?,?,'started')", [$c['jti'], $t, $id, $ip, $ua]);
+            }
             $out[$id] = $jwt;
         }
         if ($act !== 'probe') {
@@ -304,6 +314,57 @@ function issue_tickets(array $d, string $ip): array
         }
         return $out;
     });
+}
+
+// ---------- 测速结果 ----------
+
+/** 浏览器上报的结果，只能填写自己那张测速票对应的记录，且只能写一次。 */
+function save_result(array $d): void
+{
+    $st = $d['status'] ?? '';
+    if (!in_array($st, ['ok', 'stopped', 'failed'], true)) {
+        throw new HttpError(400, '请求无效');
+    }
+    $num = function (string $k, int $max) use ($d): ?int {
+        $v = $d[$k] ?? null;
+        if ($v !== null && (!is_int($v) || $v < 0 || $v > $max)) {
+            throw new HttpError(400, '请求无效');
+        }
+        return $v;
+    };
+    $v = [$num('ping', 60000), $num('down_bytes', 64 * MIB), $num('down_ms', 120000), $num('up_bytes', 16 * MIB), $num('up_ms', 120000)];
+    if ($st === 'ok' && (!$v[1] || !$v[2] || !$v[3] || !$v[4])) {
+        throw new HttpError(400, '请求无效');
+    }
+    $n = q("UPDATE results SET status=?, ping=?, down_bytes=?, down_ms=?, up_bytes=?, up_ms=?, error=? WHERE jti=? AND status='started' AND ts>?",
+        [$st, ...$v, str_in($d, 'error', 200), str_in($d, 'jti', 32), now() - 300])->rowCount();
+    if ($n !== 1) {
+        throw new HttpError(404, '记录不存在或已结束');
+    }
+}
+
+/** 后台记录分页，按 ID 倒序，每页 50 条。 */
+function records(string $kind, string $node, int $before): array
+{
+    $before = $before > 0 ? $before : PHP_INT_MAX;
+    $rows = match ($kind) {
+        'speed' => q("SELECT r.id,r.ts,r.node,COALESCE(NULLIF(n.alias,''),n.name,r.node) AS name,r.ip,r.ua,
+                CASE WHEN r.status='started' AND r.ts<? THEN 'lost' ELSE r.status END AS status,
+                r.ping,r.down_bytes,r.down_ms,r.up_bytes,r.up_ms,r.error
+            FROM results r LEFT JOIN nodes n ON n.id=r.node WHERE r.id<? AND (?='' OR r.node=?) ORDER BY r.id DESC LIMIT 51",
+            [now() - 120, $before, $node, $node])->fetchAll(),
+        'audit' => q("SELECT id,ts,who,action,status,detail FROM audit WHERE id<? AND action NOT LIKE 'ticket:%' ORDER BY id DESC LIMIT 51", [$before])->fetchAll(),
+        'sync' => q('SELECT id,ts,who,ok,count,error FROM sync_runs WHERE id<? ORDER BY id DESC LIMIT 51', [$before])->fetchAll(),
+        default => throw new HttpError(400, '请求无效'),
+    };
+    $more = count($rows) > 50;
+    $rows = array_slice($rows, 0, 50);
+    $out = ['rows' => $rows, 'next' => $more ? end($rows)['id'] : null];
+    if ($kind === 'speed') {
+        $out['sum'] = row("SELECT COUNT(*) AS total, COALESCE(SUM(ts>=?),0) AS today, COALESCE(SUM(status='ok'),0) AS ok, COUNT(DISTINCT ip) AS ips
+            FROM results WHERE (?='' OR node=?)", [day_start(), $node, $node]);
+    }
+    return $out;
 }
 
 // ---------- 对外 HTTPS ----------
@@ -702,6 +763,13 @@ function admin_api(string $op): void
         json_out(admin_state());
         return;
     }
+    if ($op === 'records') {
+        method('GET');
+        need();
+        $g = fn(string $k) => is_string($_GET[$k] ?? null) ? $_GET[$k] : '';
+        json_out(records($g('kind'), $g('node'), (int)$g('before')));
+        return;
+    }
     method('POST');
     $s = need(true);
     $who = $s['username'];
@@ -868,10 +936,8 @@ function admin_state(): array
     }
     return [
         'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id'])), 'job' => $jobs[$n['id']] ?? null], all_nodes()),
-        'runs' => q('SELECT ts,who,ok,count,error FROM sync_runs ORDER BY id DESC LIMIT 10')->fetchAll(),
         'paused' => meta('sync_paused') === '1',
         'users' => q('SELECT id,username,email FROM users ORDER BY id')->fetchAll(),
-        'audit' => q('SELECT ts,who,action,status,detail FROM audit ORDER BY id DESC LIMIT 30')->fetchAll(),
         'komari' => LG_KOMARI_URL,
         'now' => now(),
     ];

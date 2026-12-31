@@ -146,6 +146,13 @@ function migrate(PDO $pdo): void
             status TEXT NOT NULL, log TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
             PRAGMA user_version=1");
     }
+    if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 2) {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, jti TEXT NOT NULL UNIQUE, ts INTEGER NOT NULL, node TEXT NOT NULL,
+            ip TEXT NOT NULL, ua TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, ping REAL, down_bytes INTEGER, down_ms INTEGER,
+            up_bytes INTEGER, up_ms INTEGER, error TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS results_ts ON results(ts);
+            PRAGMA user_version=2");
+    }
 }
 
 function q(string $sql, array $args = []): PDOStatement
@@ -218,6 +225,7 @@ function purge(): void
     q('DELETE FROM login_attempts WHERE last<?', [$t - 86400]);
     q('DELETE FROM jobs WHERE updated<? AND id NOT IN (SELECT id FROM (SELECT id, MAX(created) FROM jobs GROUP BY node))', [$t - 30 * 86400]);
     q('DELETE FROM sync_runs WHERE ts<?', [$t - 30 * 86400]);
+    q('DELETE FROM results WHERE ts<?', [$t - 90 * 86400]);
 }
 
 // ---------- 来源与限频 ----------
