@@ -75,11 +75,12 @@ function asset(string $name): void
 {
     method('GET', 'HEAD');
     $types = ['bootstrap.min.css' => 'text/css', 'app.css' => 'text/css', 'theme.js' => 'text/javascript', 'common.js' => 'text/javascript',
-        'login.js' => 'text/javascript', 'app.js' => 'text/javascript', 'admin.js' => 'text/javascript'];
+        'login.js' => 'text/javascript', 'app.js' => 'text/javascript', 'admin.js' => 'text/javascript',
+        'favicon.svg' => 'image/svg+xml', 'favicon.png' => 'image/png'];
     if (!isset($types[$name])) {
         throw new HttpError(404, '不存在');
     }
-    header('Content-Type: ' . $types[$name] . '; charset=utf-8');
+    header('Content-Type: ' . $types[$name] . ($name === 'favicon.png' ? '' : '; charset=utf-8'));
     readfile(__DIR__ . '/../assets/' . $name);
 }
 
@@ -256,6 +257,41 @@ function key_file(string $id): string
     return LG_KEYS . "/nodes/$id.key";
 }
 
+/** 当前频控设置，未保存过的项目用默认值。每次请求都从库里读，保存后立即生效。 */
+function site_limits(): array
+{
+    $s = json_decode(meta('limits') ?? '[]', true) ?: [];
+    $out = [];
+    foreach (LIMIT_RULES as $k => [$def]) {
+        $out[$k] = $s[$k] ?? $def;
+    }
+    return $out;
+}
+
+/** 保存频控设置，返回变更说明。 */
+function save_limits(array $in): string
+{
+    $new = [];
+    foreach (LIMIT_RULES as $k => [, $min, $max]) {
+        $v = $in[$k] ?? null;
+        if (!is_int($v) || $v < $min || $v > $max) {
+            throw new HttpError(400, "频控设置 $k 须为 $min 至 $max 的整数");
+        }
+        $new[$k] = $v;
+    }
+    return tx(function () use ($new) {
+        $old = site_limits();
+        set_meta('limits', json_encode($new));
+        return implode('，', array_map(fn($k) => "$k {$old[$k]}→{$new[$k]}", array_keys(array_diff_assoc($new, $old))));
+    });
+}
+
+/** 写进 probe 和 speed 票据、由节点执行的部分。 */
+function ticket_limits(): array
+{
+    return ['lim' => array_filter(site_limits(), fn($k) => !str_starts_with($k, 'site_'), ARRAY_FILTER_USE_KEY)];
+}
+
 function make_ticket(string $node, string $act, int $ttl, array $extra = []): array
 {
     $keys = read_keys(key_file($node));
@@ -289,19 +325,20 @@ function issue_tickets(array $d, string $ip): array
             }
         }
         $t = now();
+        $lim = site_limits();
         if ($act === 'speed') {
             // 每张测速票占用 80 秒全站名额，到期自动回收
             $busy = q("SELECT ts FROM tickets WHERE action='speed' AND ts>? ORDER BY ts", [$t - 80])->fetchAll();
-            if (count($busy) >= 3) {
-                throw new HttpError(429, '当前测速人数较多，请稍后再试', max(1, $busy[0]['ts'] + 80 - $t));
+            if (count($busy) >= $lim['site_parallel']) {
+                throw new HttpError(429, '当前测速人数较多，请稍后再试', max(1, $busy[count($busy) - $lim['site_parallel']]['ts'] + 80 - $t));
             }
-            rate('speed', $src, [60 => 1, 3600 => 6], 15);
+            rate('speed', $src, [$lim['site_gap'] => 1] + [3600 => $lim['site_hour']], $lim['site_day']);
         } else {
             rate($act, $src, [60 => 12]);
         }
         $out = [];
         foreach ($ids as $id) {
-            [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30);
+            [$jwt, $c] = make_ticket($id, $act, $act === 'probe' ? 60 : 30, ticket_limits());
             q('INSERT INTO tickets(jti,action,node,src,ts,exp) VALUES(?,?,?,?,?,?)', [$c['jti'], $act, $id, $src, $t, $c['exp']]);
             if ($act === 'speed') {
                 $ua = mb_substr(mb_scrub((string)($_SERVER['HTTP_USER_AGENT'] ?? '')), 0, 300);
@@ -442,6 +479,7 @@ function health_check(string $id): array
             throw new RuntimeException('协议版本不一致，请更新节点');
         }
         $ok = true;
+        set_meta("lim|$id", ($c['lim'] ?? 0) === 1 ? '1' : '0');
         $msg = '正常' . (($c['speed'] ?? false) ? '' : '，测速开关关闭');
         // 新密钥验证通过后丢弃旧密钥
         if (count($keys) > 1) {
@@ -852,7 +890,7 @@ function admin_api(string $op): void
             return;
         case 'probe': // 启用前的浏览器直连测试
             row('SELECT 1 FROM nodes WHERE id=? AND domain IS NOT NULL', [$id]) ?? throw new HttpError(400, '尚未填写域名');
-            json_out(['ticket' => make_ticket($id, 'probe', 60)[0]]);
+            json_out(['ticket' => make_ticket($id, 'probe', 60, ticket_limits())[0]]);
             return;
         case 'browser-ok':
             q('UPDATE nodes SET browser_at=? WHERE id=?', [now(), $id]);
@@ -895,6 +933,12 @@ function admin_api(string $op): void
             });
             $log("$id $uuid");
             break;
+        case 'limits':
+            $diff = save_limits($d);
+            if ($diff !== '') {
+                $log($diff);
+            }
+            break;
         case 'account':
             $u = row('SELECT * FROM users WHERE id=?', [(int)($d['uid'] ?? 0)]) ?? throw new HttpError(404, '账号不存在');
             $pw = $d['password'] ?? '';
@@ -935,9 +979,11 @@ function admin_state(): array
             'deployed' => $j['status'] === 'success' ? $j['kind'] === 'deploy' : ($jobs[$j['node']]['deployed'] ?? false)];
     }
     return [
-        'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id'])), 'job' => $jobs[$n['id']] ?? null], all_nodes()),
+        'nodes' => array_map(fn($n) => $n + ['paired' => (bool)read_keys(key_file($n['id'])), 'job' => $jobs[$n['id']] ?? null, 'lim' => meta('lim|' . $n['id']) === '1'], all_nodes()),
         'paused' => meta('sync_paused') === '1',
         'users' => q('SELECT id,username,email FROM users ORDER BY id')->fetchAll(),
+        'limits' => site_limits(),
+        'limit_rules' => LIMIT_RULES,
         'komari' => LG_KOMARI_URL,
         'now' => now(),
     ];

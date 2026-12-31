@@ -67,7 +67,30 @@ function load_config(string $file = '/app/config.php'): void
     }
 }
 
-/** 节点限额，config.php 的 LG_LIMITS 可覆盖，全部须为正整数。 */
+/** 后台可调的频控：[默认值, 最小, 最大]。流量单位 MiB，单次测速预扣 80 MiB。 */
+const LIMIT_RULES = [
+    'site_gap' => [60, 0, 86400], 'site_hour' => [6, 1, 1000], 'site_day' => [15, 1, 5000], 'site_parallel' => [3, 1, 20],
+    'speed_gap' => [120, 0, 86400], 'speed_hour' => [3, 1, 1000], 'speed_day' => [6, 1, 5000],
+    'day_runs' => [12, 1, 5000], 'day_mib' => [1024, 80, 1048576], 'period_mib' => [20480, 80, 10485760],
+];
+
+/** 主站随签名票据下发的节点限额，本次请求内有效。不认识或越界的值忽略。 */
+function remote_limits(?array $set = null): array
+{
+    static $cur = [];
+    if ($set !== null) {
+        $cur = [];
+        foreach (['speed_gap', 'speed_hour', 'speed_day', 'day_runs', 'day_mib', 'period_mib'] as $k) {
+            $v = $set[$k] ?? null;
+            if (is_int($v) && $v >= LIMIT_RULES[$k][1] && $v <= LIMIT_RULES[$k][2]) {
+                str_ends_with($k, '_mib') ? $cur[substr($k, 0, -3) . 'bytes'] = $v * MIB : $cur[$k] = $v;
+            }
+        }
+    }
+    return $cur;
+}
+
+/** 节点限额，config.php 的 LG_LIMITS 可覆盖，全部须为正整数；主站后台的设置优先。 */
 function limits(): array
 {
     $def = [
@@ -83,7 +106,7 @@ function limits(): array
             throw new RuntimeException("LG_LIMITS[$k] 无效");
         }
     }
-    $l = $cfg + $def;
+    $l = remote_limits() + $cfg + $def;
     // 上限与 Nginx、预扣额度绑定，只能调小
     if ($l['billing_day'] > 28 || $l['down_bytes'] > 64 * MIB || $l['up_bytes'] > 16 * MIB
         || $l['down_secs'] > 10 || $l['up_secs'] > 8 || $l['check_secs'] > 20) {

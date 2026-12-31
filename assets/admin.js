@@ -241,6 +241,7 @@ async function refresh() {
       }, 3000)
     }
   }
+  drawLimits()
   const cur = $('#rec-node').value
   $('#rec-node').replaceChildren(el('option', { value: '' }, '全部节点'), ...S.nodes.map((n) => el('option', { value: n.id }, n.alias || n.name)))
   $('#rec-node').value = cur
@@ -289,11 +290,67 @@ $('#sync-now').addEventListener('click', (e) => act(e.target, async () => {
 $('#pause').addEventListener('click', (e) => act(e.target, () => post('sync-pause', { paused: !S.paused }).then(() => S.paused ? '已恢复' : '已暂停')))
 $('#logout').addEventListener('click', () => api('/kidding/logout', {}).finally(() => location.replace('/kidding')))
 
+// ---------- 频控 ----------
+const LIMIT_GROUPS = [
+  ['每个用户，全站合计', [['site_gap', '两次测速间隔（秒）'], ['site_hour', '每小时次数'], ['site_day', '每天次数']]],
+  ['每个用户，对同一节点', [['speed_gap', '两次测速间隔（秒）'], ['speed_hour', '每小时次数'], ['speed_day', '每天次数']]],
+  ['每个节点，所有用户合计', [['day_runs', '每天次数'], ['day_mib', '每天流量（GiB）'], ['period_mib', '每月流量（GiB）']]],
+  ['全站', [['site_parallel', '同时测速人数']]]
+]
+const LIMIT_NAMES = Object.fromEntries(LIMIT_GROUPS.flatMap(([g, fs]) => fs.map(([k, t]) => [k, `${g}：${t}`])))
+const isGib = (k) => k.endsWith('_mib')
+const limInputs = {}
+let limDirty = false
+
+function drawLimits() {
+  if (!Object.keys(limInputs).length) {
+    $('#lim-fields').replaceChildren(...LIMIT_GROUPS.map(([title, fields]) => el('fieldset', { class: 'mb-4' }, el('legend', { class: 'fs-6 fw-semibold' }, title),
+      el('div', { class: 'row g-3' }, ...fields.map(([k, label]) => {
+        const [, min, max] = S.limit_rules[k]
+        const [i, box] = input(label, '', 'col-6 col-md-4')
+        const u = isGib(k) ? 1024 : 1
+        i.type = 'number'
+        i.required = true
+        i.step = isGib(k) ? 'any' : '1'
+        i.min = min / u
+        i.max = max / u
+        limInputs[k] = i
+        return box
+      })))))
+  }
+  if (!limDirty) fillLimits(S.limits)
+  const old = S.nodes.filter((n) => n.selected && n.enabled && !n.lim)
+  $('#lim-old').classList.toggle('d-none', !old.length)
+  $('#lim-old').textContent = `这些节点的程序较旧，仍按默认的节点限制执行：${old.map((n) => n.alias || n.name).join('、')}。请到“节点管理”的“设置”里点“更新节点程序”，每台只需一次。`
+}
+
+function fillLimits(v) {
+  for (const [k, i] of Object.entries(limInputs)) i.value = isGib(k) ? +(v[k] / 1024).toFixed(3) : v[k]
+  limitHint()
+}
+const readLimits = () => Object.fromEntries(Object.entries(limInputs).map(([k, i]) => [k, Math.round(Number(i.value) * (isGib(k) ? 1024 : 1))]))
+function limitHint() {
+  const v = readLimits()
+  const day = Math.floor(v.day_mib / 80)
+  $('#lim-hint').textContent = `每次测速按 80 MiB 计入流量：每天流量够 ${day} 次，每月流量够 ${Math.floor(v.period_mib / 80)} 次。`
+    + (day < v.day_runs ? `每天流量不够 ${v.day_runs} 次，会先用完流量。` : '')
+}
+$('#limits').addEventListener('input', () => { limDirty = true; limitHint() })
+$('#lim-reset').addEventListener('click', () => { limDirty = true; fillLimits(Object.fromEntries(Object.entries(S.limit_rules).map(([k, r]) => [k, r[0]]))) })
+$('#limits').addEventListener('submit', (e) => {
+  e.preventDefault()
+  act($('#lim-save'), async () => {
+    await post('limits', readLimits())
+    limDirty = false
+    return '频控已保存，立即生效'
+  })
+})
+
 // ---------- 记录 ----------
 const ACTIONS = {
   'login:admin': '登录后台', 'cli:reset': '命令行重置密码', ops: '工作台接口', 'ops:pair': '工作台配对节点',
   'admin:preview': '读取机器列表', 'admin:select': '调整勾选', 'admin:sync': '手动同步', 'admin:sync-pause': '同步开关',
-  'admin:node': '保存节点设置', 'admin:pair': '换发密钥', 'admin:health': '身份校验', 'admin:browser-ok': '浏览器直连测试',
+  'admin:node': '保存节点设置', 'admin:limits': '修改频控', 'admin:pair': '换发密钥', 'admin:health': '身份校验', 'admin:browser-ok': '浏览器直连测试',
   'admin:deploy': '部署节点', 'admin:uninstall': '卸载节点', 'admin:enable': '启用或停用', 'admin:rebind': '重新绑定', 'admin:account': '修改账号'
 }
 const RESULT = { ok: ['完成', 'success'], stopped: ['用户停止', 'secondary'], failed: ['失败', 'danger'], started: ['进行中', 'info'], lost: ['未完成', 'warning'] }
@@ -321,7 +378,7 @@ const LISTS = {
     el('td', { class: 'ellipsis', title: r.who }, /^[0-9a-f]{24}$/.test(r.who) ? `访客 ${r.who.slice(0, 8)}` : r.who),
     el('td', {}, ACTIONS[r.action] || r.action),
     el('td', {}, el('span', { class: `badge text-bg-${r.status === 'ok' ? 'success' : 'danger'}` }, r.status === 'ok' ? '成功' : '失败')),
-    el('td', { class: 'wrap' }, nodeNames(r.detail) || '-')) },
+    el('td', { class: 'wrap' }, (r.action === 'admin:limits' ? r.detail.replace(/[a-z]+_[a-z]+/g, (k) => (LIMIT_NAMES[k] || k).replace('GiB', 'MiB')) : nodeNames(r.detail)) || '-')) },
   sync: { body: '#runs', more: '#runs-more', cols: 3, row: (r) => el('tr', {}, el('td', {}, fmtTime(r.ts)), el('td', {}, r.who === 'cron' ? '自动' : r.who),
     el('td', { class: 'wrap' }, r.ok ? `成功，${r.count} 台` : `失败：${r.error}`)) }
 }

@@ -1,6 +1,6 @@
 <?php require __DIR__ . '/head.php'; ?>
 <body>
-<header class="topbar"><div class="wrap-main"><h1 class="brand">Looking Glass</h1></div></header>
+<header class="topbar"><div class="wrap-main"><h1 class="brand"><img src="/assets/favicon.svg" alt="" width="26" height="26">Looking Glass</h1></div></header>
 <main class="wrap-main">
   <section class="panel"><div class="panel-body">
     <label class="form-label text-muted small" for="node">测速节点</label>

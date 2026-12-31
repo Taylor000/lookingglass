@@ -42,6 +42,7 @@ function ticket(string $action): array
     if (($c['act'] ?? '') !== $action) {
         throw new HttpError(403, '凭证与操作不符');
     }
+    remote_limits((array)($c['lim'] ?? []));
     return $c;
 }
 
@@ -152,7 +153,7 @@ function start_speed(array $c, string $ip): string
             if (!$b['ok']) {
                 throw new HttpError(429, '节点测速额度已用完', $b['retry']);
             }
-            rate('speed', $src, [$l['speed_gap'] => 1, 3600 => $l['speed_hour']], $l['speed_day']);
+            rate('speed', $src, [$l['speed_gap'] => 1] + [3600 => $l['speed_hour']], $l['speed_day']);
             foreach ([$b['dk'], $b['pk']] as $k) {
                 q('INSERT INTO usage(k,bytes,runs) VALUES(?,?,1) ON CONFLICT(k) DO UPDATE SET bytes=bytes+excluded.bytes, runs=runs+1', [$k, $b['cost']]);
             }
@@ -318,7 +319,7 @@ function node_health(): void
     tx(fn() => consume($c, 'health'));
     $t = now();
     json_out(['proof' => sign(['iss' => LG_NODE_ID, 'aud' => LG_ORIGIN, 'jti' => bin2hex(random_bytes(16)), 'iat' => $t, 'exp' => $t + 30,
-        'nonce' => $c['nonce'], 'proto' => LG_PROTO, 'speed' => LG_SPEED_ENABLED], read_keys(LG_KEYS . '/node.key'))]);
+        'nonce' => $c['nonce'], 'proto' => LG_PROTO, 'speed' => LG_SPEED_ENABLED, 'lim' => 1], read_keys(LG_KEYS . '/node.key'))]);
 }
 
 // ---------- 诊断 ----------

@@ -1,7 +1,7 @@
 <?php require __DIR__ . '/head.php'; ?>
 <body>
 <header class="topbar"><div class="wrap-admin">
-  <h1 class="brand">测速管理</h1>
+  <h1 class="brand"><img src="/assets/favicon.svg" alt="" width="26" height="26">测速管理</h1>
   <div class="d-flex gap-2"><a class="btn btn-sm btn-outline-secondary" href="/">查看前台</a><button class="btn btn-sm btn-outline-secondary" id="logout">退出</button></div>
 </div></header>
 <div class="alert toast-msg d-none" id="msg" role="alert"></div>
@@ -11,7 +11,7 @@
     <a href="#records">测速记录</a>
     <a href="#sync">服务器同步</a>
     <a href="#audit">操作日志</a>
-    <a href="#account">账号设置</a>
+    <a href="#settings">设置</a>
   </nav>
   <main>
     <div data-page="nodes">
@@ -70,7 +70,16 @@
       </section>
     </div>
 
-    <div data-page="account" class="d-none">
+    <div data-page="settings" class="d-none">
+      <section class="panel">
+        <div class="panel-head"><div><h2>测速频控</h2><div class="small text-muted mt-1">保存后，下一次测速立即按新限制执行</div></div></div>
+        <form class="panel-body" id="limits">
+          <div class="alert alert-warning small d-none" id="lim-old"></div>
+          <div id="lim-fields"></div>
+          <p class="small text-muted" id="lim-hint"></p>
+          <div class="d-flex gap-2"><button class="btn btn-sm btn-primary" id="lim-save">保存</button><button type="button" class="btn btn-sm btn-outline-secondary" id="lim-reset">填入默认值</button></div>
+        </form>
+      </section>
       <section class="panel">
         <div class="panel-head"><div><h2>管理员账号</h2><div class="small text-muted mt-1">密码至少 9 个字符，留空表示不修改。改密后需重新登录。</div></div></div>
         <div class="panel-body" id="users"></div>

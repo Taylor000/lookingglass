@@ -117,6 +117,28 @@ job_progress(['id' => $j, 'status' => 'success', 'log' => 'ok']);
 ok('结束后不可再写', code(fn() => job_progress(['id' => $j, 'status' => 'running'])) === 404);
 $j = create_job($a, 'uninstall', 1); $GLOBALS['LG_NOW'] += 61;
 ok('工作台不响应则失败', claim_job() === null && val('SELECT status FROM jobs WHERE id=?', [$j]) === 'failed');
+// 频控设置
+clean(); remote_limits(['speed_gap' => 0, 'speed_hour' => 100, 'speed_day' => 100, 'day_runs' => 20, 'day_mib' => 1600]);
+for ($i = 0; $i < 20; $i++) { $r = code(fn() => start_speed(c(), '8.8.8.8')); done(); }
+ok('票据放宽节点限额', $r === 200 && code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+remote_limits(['day_runs' => 0, 'day_mib' => '9', 'down_bytes' => 1]);
+ok('越界与未知限额忽略', limits()['day_runs'] === 12 && limits()['day_bytes'] === 1024 * MIB && limits()['down_bytes'] === 64 * MIB);
+clean(); remote_limits(['speed_gap' => 3600, 'speed_hour' => 5]);
+start_speed(c(), '8.8.8.8'); done(); $GLOBALS['LG_NOW'] += 3599;
+ok('间隔恰为一小时仍生效', code(fn() => start_speed(c(), '8.8.8.8')) === 429);
+remote_limits([]);
+$def = site_limits();
+ok('频控默认值与节点一致', $def['speed_gap'] === limits()['speed_gap'] && $def['speed_hour'] === limits()['speed_hour'] && $def['speed_day'] === limits()['speed_day']
+    && $def['day_runs'] === limits()['day_runs'] && $def['day_mib'] * MIB === limits()['day_bytes'] && $def['period_mib'] * MIB === limits()['period_bytes']);
+ok('频控越界拒绝', code(fn() => save_limits(['site_day' => 0] + $def)) === 400 && code(fn() => save_limits(['site_day' => '5'] + $def)) === 400 && code(fn() => save_limits([])) === 400);
+clean(); q('UPDATE nodes SET selected=1, enabled=1 WHERE id=?', [$a]); write_keys($a, ['k1' => random_bytes(32)]);
+$iss = fn() => code(fn() => issue_tickets(['action' => 'speed', 'nodes' => [$a]], '8.8.8.8'));
+ok('主站默认间隔', $iss() === 200 && $iss() === 429);
+$diff = save_limits(['site_gap' => 0, 'site_parallel' => 2, 'speed_day' => 9] + $def);
+ok('保存后立即生效', $iss() === 200 && $iss() === 429 && str_contains($diff, 'site_gap 60→0'));
+$tk = issue_tickets(['action' => 'probe', 'nodes' => [$a]], '8.8.8.8')[$a];
+ok('票据携带节点限额', ((array)verify($tk, read_keys(key_file($a)), LG_ORIGIN, $a)['lim'])['speed_day'] === 9);
+q('DELETE FROM results');
 // 测速结果
 $ins = fn(string $j) => q("INSERT INTO results(jti,ts,node,ip,status) VALUES(?,?,?,'8.8.8.8','started')", [$j, now(), $a]);
 $good = ['jti' => str_repeat('a', 32), 'status' => 'ok', 'ping' => 180, 'down_bytes' => 1000, 'down_ms' => 10, 'up_bytes' => 1000, 'up_ms' => 10];
